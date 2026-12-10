@@ -185,7 +185,7 @@ def test_serve_with_a_missing_or_unknown_purpose_exits_with_a_clear_error(tmp_pa
 
 
 @pytest.mark.parametrize("name", [
-    "Export_customers", "export_customers ", "export‐customers", "expоrt_customers",
+    "Export_customers", "export_customers ", "export\u2010customers", "exp\u043ert_customers",
     "get_purchase_history\x00", "../export_customers", "",
 ])
 async def test_tool_name_tricks_are_blocked(audit, acme_policy, name):

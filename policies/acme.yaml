@@ -17,6 +17,11 @@
 
 version: 1
 
+# Audit entries older than this are removed by `ottergate prune`.
+# Privacy and Legal own this setting (design doc decision: 90 days).
+audit:
+  retention_days: 90
+
 purposes:
   refund_request:
     description: Process a refund for a specific order raised in a support ticket

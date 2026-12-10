@@ -2,6 +2,55 @@
 
 Every milestone gets the same review before it goes up for merge. Newest first.
 
+# Milestone 4: evidence, plus a whole-project review
+
+**Scope:** the hash-chained log, signing keys, `verify`, anchors, retention pruning, the new commands, `--tools-command`, and the CI workflow. Every earlier milestone was re-reviewed too: all earlier attack scripts re-run, key protections re-broken, and every claim in the docs checked against the code.
+
+## What was checked and came back clean
+
+- **Scans across the whole repo.** No risky calls, no new third-party dependencies (new imports are all standard library), versions in sync (1.0.0), file permissions unchanged.
+- **Log tampering attempts all caught:** an edited line (named exactly), removed, reordered, duplicated or inserted lines, a removed first line, blank and garbage lines, duplicate keys inside a line, a forged chain rebuilt without the key, an edited last entry (with a key), a log cut short or fully rewritten (with an anchor), and old entries removed without a matching prune record.
+- **Concurrency:** four processes appending 160 entries at once produce one unbroken chain.
+- **Keys:** a key readable by others, too short, behind a symlink or owned by someone else is refused; `keygen` never overwrites; MACs are compared in constant time.
+- **Failure handling:** a log with a corrupt or forged last entry won't be continued, and if a write fails mid-session every later call is refused instead of run unlogged.
+- **`--tools-command`:** the launched tool server gets only the MCP library's minimal, safe set of environment variables, not the operator's secrets.
+- **CI:** read-only token, actions pinned to full commit SHAs, `pull_request` (never `pull_request_target`), and no credentials left on disk. A test enforces all three.
+- **Regression:** every attack script from milestones 1 to 3 was re-run, and the most important protections from each milestone were deliberately broken again. All still caught.
+
+## Findings and fixes
+
+| # | Finding | Severity | Fix |
+| --- | --- | --- | --- |
+| 1 | The audit log was accepted in a folder other users can write to, so they could swap the file (the policy file got this check in milestone 2; the log didn't). | Medium | The log's folder must not be writable by others, unless it's sticky like `/tmp`. |
+| 2 | `verify` could read a whole line into memory before checking its size. | Low | Lines are read with a hard size cap. |
+| 3 | `prune` verified the file, then read it again to rewrite it. | Low | It reads once, verifies those exact bytes, and rewrites them, all under the lock. |
+| 4 | **Correction to the milestone 3 review:** it said there were no hidden characters, but its own tests added later contained literal zero-width spaces and a right-to-left override, plus look-alike letters (a Cyrillic "о", a Unicode hyphen). They were test data, but invisible characters in source are exactly the "trojan source" trick a reviewer can't see. The cause: the editing tool turned written escapes into the real characters. | Medium | All replaced with visible escape codes, written in a way the tool can't convert. Two new tests fail if any hidden character appears in the repo, or if any Python file isn't plain ASCII. |
+| 5 | The demo's tamper check named the line *after* the edited one. | Low | `verify` now names the edited line itself. |
+
+## Mutation testing
+
+All 20 milestone 4 protections were deliberately broken, one at a time. Three weren't caught at first: the sequence-number check and the line-size cap (both backed by another layer, so the tests couldn't tell them apart) and the first-entry check (a real gap: a one-entry log with an edited link wasn't caught). Targeted tests were added; all are caught now.
+
+## Earlier carry-forwards, closed
+
+| From | Item | Status |
+| --- | --- | --- |
+| Milestone 1 | Library tracebacks in `serve` | Done in milestone 1. |
+| Milestone 1 | Hash-locked installs | CI installs with `--require-hashes` as soon as `requirements.lock` exists. Generating it needs PyPI access, which this build environment didn't have; the README has the one command to run. |
+| Milestone 2 | Fail closed | Done, and extended: an unwritable log now stops the session too. |
+| Milestone 2 | Cross-customer access | Done in milestone 2.1. |
+| Milestone 2 | Field minimization and record limits | Done in milestone 3. |
+| Milestone 2 | Tool descriptions | Cleaned of control characters and capped in milestone 3; the wording itself still passes through (see below). |
+| Design doc | 90-day retention | Done: `audit.retention_days` in the policy, `ottergate prune`. |
+| Design doc | "Drop-in proxy" | Done: `serve --tools-command` fronts any MCP tool server over stdio. |
+
+## Known limits, stated plainly
+
+- **Without a key or an anchor**, someone who can write the log file can rebuild the whole chain, or quietly cut entries off the end. Use `--log-key`, and record head hashes somewhere else.
+- **A tool may already have run** when a log write fails; the session then stops, but that one call's outcome isn't logged. Disk-full is the realistic cause.
+- **Retention pruning** is a command to schedule, not automatic.
+- The limits from milestone 3 still stand: pattern-based detection, tool description wording, and unmasked arguments.
+
 # Milestone 3: minimization and detection
 
 **Scope:** field allow-lists, free-text masking, record limits, result rebuilding, tool-listing cleanup, and the policy changes behind them. Reviewed as an attacker: a malicious ticket author, a confused or manipulated agent, and a buggy or compromised tool server.

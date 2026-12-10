@@ -51,4 +51,5 @@ async def test_audit_log_never_stores_personal_data(audit, open_policy):
     customer = CUSTOMERS["C-001"]
     for value in (customer["name"], customer["email"], customer["phone"], customer["home_address"], "Ada"):
         assert value not in raw_log, f"audit log leaked {value!r}"
-    assert '"argument_names": ["amount", "order_id", "reason"]' in raw_log
+    refund = [e for e in audit.entries() if e.get("tool") == "issue_refund"][0]
+    assert refund["argument_names"] == ["amount", "order_id", "reason"]

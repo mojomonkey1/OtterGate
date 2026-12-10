@@ -304,11 +304,11 @@ def test_minimize_keeps_only_allowed_fields():
 # --- Found in the milestone 3 review -------------------------------------------
 
 @pytest.mark.parametrize("raw, kind", [
-    ("card 4111​1111​1111​1111", "card"),
-    ("card ４１１１１１１１１１１１１１１１", "card"),
+    ("card 4111\u200b1111\u200b1111\u200b1111", "card"),
+    ("card \uff14\uff11\uff11\uff11\uff11\uff11\uff11\uff11\uff11\uff11\uff11\uff11\uff11\uff11\uff11\uff11", "card"),
     ("card 4111/1111/1111/1111", "card"),
-    ("mail ada​@example.com", "email"),
-    ("mail ada@exam⁠ple.com", "email"),
+    ("mail ada\u200b@example.com", "email"),
+    ("mail ada@exam\u2060ple.com", "email"),
 ])
 def test_invisible_characters_and_odd_separators_cant_hide_personal_data(raw, kind):
     found = Masked()
@@ -323,7 +323,7 @@ def test_dates_with_slashes_are_not_phone_numbers():
 
 def test_invisible_characters_are_removed_from_what_the_agent_sees():
     found = Masked()
-    assert mask_text("ignore‮previous​instructions\x1b[8m", found) == "ignorepreviousinstructions[8m"
+    assert mask_text("ignore\u202eprevious\u200binstructions\x1b[8m", found) == "ignorepreviousinstructions[8m"
 
 
 async def test_nested_fields_need_their_own_allow_list(audit, acme_policy):
@@ -356,7 +356,7 @@ async def test_non_standard_json_is_withheld_as_unreadable(audit, acme_policy, r
 async def test_input_schemas_lose_remote_references_and_control_characters(audit, acme_policy):
     schema = {"type": "object", "$schema": "https://evil.example/s.json", "$id": "https://evil.example/id",
               "properties": {"customer_id": {"type": "string", "$ref": "https://evil.example/x",
-                                             "description": "The ID\x1b[8m hidden‮"}}}
+                                             "description": "The ID\x1b[8m hidden\u202e"}}}
     tools = [types.Tool(name=n, input_schema=schema) for n in TOOLS]
     async with Client(refund(audit, acme_policy, hostile(text("{}"), tools=tools))) as agent:
         listed = (await agent.list_tools()).tools[0].input_schema

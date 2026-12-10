@@ -195,10 +195,20 @@ class Purpose(BaseModel):
         return [o for o in self.obligations if o.principle is principle]
 
 
+class AuditSettings(BaseModel):
+    """Audit log settings, owned by Privacy and Legal like the rest of the policy."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    retention_days: int = Field(default=90, ge=1, le=3650)
+    """How long audit entries are kept. `ottergate prune` removes older ones."""
+
+
 class Policy(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     version: int = Field(ge=1, le=1)
+    audit: AuditSettings = Field(default_factory=AuditSettings)
     purposes: dict[str, Purpose] = Field(min_length=1)
     sha256: str = Field(default="", exclude=True)
     """Hash of the exact bytes loaded, so the log can prove which policy was in force."""

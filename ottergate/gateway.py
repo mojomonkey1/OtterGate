@@ -1,25 +1,31 @@
 """OtterGate: an MCP proxy that sits between an AI agent and its tools.
 
 To the agent, OtterGate looks like the tool server. To the tool server,
-OtterGate looks like the agent. Every tool call passes through `on_call_tool`.
+OtterGate looks like the agent. Every tool call passes through `on_call_tool`,
+in this order:
 
-Milestone 2 enforces purpose limitation:
-- The operator declares the purpose when starting OtterGate. The agent has no
-  way to see or change it.
-- The agent is only shown the tools its purpose allows.
-- Calls to any other tool are blocked. The agent gets a generic denial; the
-  reason and the clause behind it go only to the audit log.
-- Arguments the tool doesn't declare are stripped before forwarding, so the
-  agent can't pass extra data through.
-- If the policy check itself fails for any reason, the call is blocked
-  (fail closed).
+1. Purpose: the operator declares the purpose (and, for locked purposes, the
+   one customer) when starting OtterGate. The agent can't see or change
+   either, and is only shown the tools its purpose allows. Other calls are
+   blocked with a generic denial; the reason and clause go to the audit log.
+2. Arguments the tool doesn't declare are stripped, and oversized arguments
+   are blocked, before anything is forwarded.
+3. Customer lock: arguments must point at the session's customer, and
+   records a refund acts on must already be verified this session.
+4. After the call: the result must belong to the session's customer, then it
+   is rebuilt with only allowed fields and personal data in free text masked
+   (see minimize.py). Anything ambiguous, unreadable or oversized is withheld.
+
+Every step fails closed: a crash in any check blocks or withholds, and if the
+audit log can't be written, the session stops.
 
 Logging rules (the log must never become a copy of personal data):
 - Anything the agent sends is untrusted, including tool names and argument
   names. We only log names the tool server declared; the rest is counted.
 - Error text from tools can echo data, so we log error codes, never messages.
+- Removed fields are logged by name, masked data by kind and count, never values.
 - `decision` is what OtterGate decided (allowed / blocked). `outcome` is what
-  actually happened (ok / tool_error / gateway_error / not_forwarded).
+  actually happened (ok / tool_error / gateway_error / not_forwarded / withheld).
 """
 
 from __future__ import annotations
@@ -38,7 +44,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.shared.exceptions import MCPError
 
 from ottergate._version import __version__
-from ottergate.audit import AuditLog
+from ottergate.audit import AuditLog, AuditLogError
 from ottergate.minimize import Masked, TooDeep, mask_value, minimize_record, strip_invisible
 from ottergate.policy import FIELD_PATH_PATTERN, Policy, PolicyError, Principle, Purpose
 
@@ -370,6 +376,17 @@ def build_gateway(
         return shaped, {"masked": minimized.masked.counts, "removed": minimized.removed}
 
     async def on_call_tool(ctx, params: types.CallToolRequestParams) -> types.CallToolResult:
+        """Every call is logged. If the log can't be written, the session stops:
+        this call and every later one get a generic failure and nothing is forwarded."""
+        if ctx.lifespan_context.get("log_broken"):
+            return _text_result(GENERIC_FAILURE)
+        try:
+            return await handle_call(ctx, params)
+        except AuditLogError:
+            ctx.lifespan_context["log_broken"] = True
+            return _text_result(GENERIC_FAILURE)
+
+    async def handle_call(ctx, params: types.CallToolRequestParams) -> types.CallToolResult:
         tools: Client = ctx.lifespan_context["tools"]
         declared: dict[str, frozenset[str]] = ctx.lifespan_context["declared"]
         provided = dict(params.arguments or {})

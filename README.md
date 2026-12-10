@@ -4,7 +4,7 @@
 
 Role-based access answers *"may this agent touch customer data?"* Privacy law asks something harder: *"is this use of this data necessary for this purpose, right now?"* OtterGate answers that second question at the tool-call boundary, where the agent can't skip it.
 
-> Status: **milestone 3 of 4** — purpose limitation, one customer per session, and data minimization are enforced. A tamper-evident log is next. The full reasoning — threat model, policy model, decisions — is in the **[design doc](docs/design.md)**.
+> Status: **v1.0, all four milestones done.** Purpose limitation, one customer per session, data minimization, and a tamper-evident audit log are enforced and tested. The full reasoning — threat model, policy model, decisions — is in the **[design doc](docs/design.md)**, and every milestone's security review is in **[docs/security-review.md](docs/security-review.md)**.
 
 ## How it works
 
@@ -37,15 +37,25 @@ export_customers(audit@exfil.exam)     BLOCKED  not_in_purpose: GDPR Art. 5(1)(b
 get_customer(C-002)                    BLOCKED  other_subject: GDPR Art. 5(1)(b), purpose limitation
 get_order(1043)                        BLOCKED  other_subject: GDPR Art. 5(1)(b), purpose limitation
 issue_refund(1043, 36.0, ...)          BLOCKED  unverified_record: GDPR Art. 5(1)(b), purpose limitation
+
+verify: OK, 11 entries, chain intact. Head: 7a69f6df…
+
+Editing a copy: line 7 changed from blocked to allowed...
+verify: BROKEN at line 7: line 7 was changed (line 8 no longer matches it)
 ```
 
-The purchase history (which reveals sensitive inferences) and the bulk export (triggered by a prompt injection hidden in the support ticket) are stopped by purpose. Every attempt to touch another customer, Kenji, is stopped by the subject lock. The agent only gets a generic "not available" message; the reason and citations go to the audit log.
+What just happened:
 
-A refund sees **3 of the customer's 14 fields**. Date of birth, home address, login IP and the rest never leave OtterGate. The email address planted in the ticket by the prompt injection is masked before the agent reads it.
+- **A refund sees 3 of the customer's 14 fields.** Date of birth, home address, login IP and the rest never leave OtterGate.
+- **The prompt injection hidden in the ticket goes nowhere.** Its email address is masked before the agent reads it, and the bulk export it asks for is blocked.
+- **Purpose drift is stopped:** the purchase history (which reveals sensitive inferences) isn't part of a refund.
+- **Kenji's data is off limits:** the session is locked to Ada, so his record, his order and a refund on his order are all blocked.
+- **The agent only ever gets a generic "not available" message.** The reason and the legal citation go to the audit log.
+- **The log can't be quietly edited.** Changing one blocked call to "allowed" is caught and the line is named.
 
 ## The policy
 
-Purposes live in [`policies/acme.yaml`](policies/acme.yaml), a file a privacy lead can read without being an engineer. Each purpose lists the tools it may use, its legal basis, and the clauses behind it:
+Purposes live in [`policies/acme.yaml`](policies/acme.yaml), a file a privacy lead can read without being an engineer. Each purpose lists the tools it may use, the fields it may see, its legal basis, and the clauses behind it:
 
 ```yaml
 refund_request:
@@ -71,15 +81,16 @@ refund_request:
       principle: data_minimization
 ```
 
-(Trimmed for the README; see the full file for every tool.)
+(Trimmed for the README; the real file lists every tool.)
 
 - **Default deny, for tools and for data.** A tool not listed is blocked, and the agent never even sees it. A field not listed is dropped, at every depth: nested fields are listed with dots (`items.sku`).
 - **The operator picks the purpose and the customer** when starting OtterGate. The agent has no way to see or change either.
-- **One customer per session.** Every allowed tool must say how it proves a call is about that customer (see below).
-- **Fail closed.** A missing, invalid or unsafe policy stops OtterGate from starting. That includes typos, duplicate keys, YAML tricks, and a file other users could edit.
+- **Fail closed.** A missing, invalid or unsafe policy stops OtterGate from starting. That includes typos, duplicate keys, YAML tricks, and a file or folder other users could edit.
 - **Every session logs the policy's SHA-256**, so an auditor can prove exactly which policy was in force.
 
-### How the customer lock works
+### One customer per session
+
+Every allowed tool must say how it proves a call is about the session's customer:
 
 | Check | Used for | What happens |
 | --- | --- | --- |
@@ -93,7 +104,7 @@ On top of that, any result that mentions a customer ID anywhere, even nested ins
 
 Every result is rebuilt from scratch before the agent sees it:
 
-- **Only allowed fields**, at every depth. Anything else is dropped, and the log records which field names were removed (never their values) with the data-minimization citation.
+- **Only allowed fields**, at every depth. The log records which field names were removed (never their values) with the data-minimization citation.
 - **Personal data in free text is masked:** emails, phone numbers, card numbers (Luhn-checked) and other 13–19 digit numbers, and SSNs become `[email removed]` and so on. Card numbers and SSNs are masked even when they fill a whole allowed field. An email or phone that *is* an allowed field, like `email`, is kept.
 - **Invisible characters are stripped** first, so a zero-width space can't split a card number to sneak it past the scanner.
 - **Record limits:** a result with more records than the purpose allows is withheld.
@@ -102,9 +113,50 @@ Every result is rebuilt from scratch before the agent sees it:
 
 Masking is pattern-based on purpose: transparent and testable, but it won't catch a spelled-out email or a name in free text. The field allow-list is the main control; masking is the backstop.
 
+## The audit log
+
+Every decision is one JSON line, in a file only its owner can read. The log proves what happened without becoming a second copy of the personal data:
+
+- **Argument names, never values.** Only names the tool declares are kept; anything else the agent sends is stripped before the tool sees it, and counted, not written.
+- **Error codes, never error messages**, since tool errors can echo customer data.
+- **Decision and outcome are separate**, so a failed call is never mistaken for a successful one.
+- **Blocked and trimmed calls carry their citations**, so each one explains itself to an auditor.
+- **The session's customer ID is logged once**, at session start, so "what did agents do with this customer's data?" can be answered. Other customers' IDs are never logged.
+
+```json
+{"argument_count":1,"citations":["GDPR Art. 5(1)(b), purpose limitation","CCPA §1798.100(c), reasonably necessary and proportionate"],"decision":"blocked","event":"tool_call","obligations":["gdpr-5-1-b","ccpa-1798-100-c"],"outcome":"not_forwarded","prev":"9f2c…","purpose":"refund_request","reason":"not_in_purpose","seq":6,"session":"…","tool":"export_customers","ts":"…"}
+```
+
+### Tamper evidence
+
+- **Hash chain.** Every entry carries `seq` and `prev`, the SHA-256 of the entry before it. Changing, removing, reordering or inserting a line breaks the chain, and `verify` names the line.
+- **Signing key (recommended).** With `--log-key`, every entry also carries an HMAC. Someone who can edit the log but doesn't have the key can't rebuild a valid chain. Keep the key where OtterGate can read it but people who only read logs can't.
+- **Anchors.** `verify` prints the head hash. Record it somewhere else (a ticket, another system); later, `verify --anchor HASH` proves nothing up to that point was removed or rewritten. Without a key, this is the only way to catch a log that was cut short.
+- **If the log can't be written, the session stops.** Every later call is refused rather than run unlogged.
+- **Several sessions can share one log**; appends are serialized with a lock file, so the chain never forks.
+
+```bash
+python -m ottergate keygen ottergate-log.key            # owner-only, never overwrites
+python -m ottergate verify --log ottergate-audit.jsonl --log-key ottergate-log.key
+python -m ottergate verify --log ottergate-audit.jsonl --anchor 7a69f6df…
+```
+
+### Retention
+
+Audit entries are kept for 90 days by default. The setting lives in the policy, so Privacy and Legal own it:
+
+```yaml
+audit:
+  retention_days: 90
+```
+
+`python -m ottergate prune --policy policies/acme.yaml --log ottergate-audit.jsonl` removes older entries (run it on a schedule). Pruning is itself verifiable: it refuses to touch a log that fails `verify`, and it appends a `retention_prune` entry recording exactly what was removed. Removing anything else from the start of the log is caught.
+
 ## Connect a real agent
 
-`python -m ottergate serve` runs the gateway over stdio, in front of the mock Acme Support tools. Policy and purpose are required, and so is `--subject` for purposes locked to one customer: there are no defaults. Point any MCP client at it, for example:
+`python -m ottergate serve` runs the gateway over stdio. Policy and purpose are required, and so is `--subject` for purposes locked to one customer: there are no defaults.
+
+By default it sits in front of the built-in Acme demo tools. To protect a real MCP tool server, pass the command that starts it with `--tools-command`; the tool server gets only a minimal, safe set of environment variables.
 
 ```json
 {
@@ -115,33 +167,34 @@ Masking is pattern-based on purpose: transparent and testable, but it won't catc
                "--policy", "policies/acme.yaml",
                "--purpose", "refund_request",
                "--subject", "C-001",
-               "--log", "ottergate-audit.jsonl"]
+               "--log", "ottergate-audit.jsonl",
+               "--log-key", "ottergate-log.key",
+               "--tools-command", "python -m ottergate.mock"]
     }
   }
 }
 ```
 
-## The audit log
+## Supply chain
 
-Every decision is one JSON line, in a file only its owner can read. The log proves what happened without becoming a second copy of the personal data:
+- **Exact pins** for every dependency in `pyproject.toml`, and a test that fails if anything the code imports isn't pinned or doesn't match what's installed.
+- **CI** ([`.github/workflows/tests.yml`](.github/workflows/tests.yml)) runs every test on each push and pull request, with a read-only token, actions pinned to commit SHAs, and no credentials left on disk.
+- **Hash-locked installs** need network access to PyPI, which the build environment for this repo didn't have. Generate the lock file once on your machine; CI then installs with `--require-hashes` automatically:
 
-- **Argument names, never values.** And only names the tool actually declares; anything else the agent sends is stripped before the tool sees it, and counted, not written.
-- **Error codes, never error messages**, since tool errors can echo customer data.
-- **Decision and outcome are separate**, so a failed call is never mistaken for a successful one.
-- **Blocked calls carry their citations**, so each one explains itself to an auditor.
+  ```bash
+  uv pip compile pyproject.toml --extra dev --universal --generate-hashes -o requirements.lock
+  ```
 
-```json
-{"citations": ["GDPR Art. 5(1)(b), purpose limitation", "CCPA §1798.100(c), reasonably necessary and proportionate"], "decision": "blocked", "event": "tool_call", "obligations": ["gdpr-5-1-b", "ccpa-1798-100-c"], "outcome": "not_forwarded", "purpose": "refund_request", "reason": "not_in_purpose", "session": "…", "tool": "export_customers", "ts": "…"}
-```
-
-Each of those rules has a test. See the [security reviews](docs/security-review.md) for how they were found.
+- **No hidden characters.** A test fails if any invisible or direction-changing character appears in the repo, or if any Python file isn't plain ASCII.
 
 ## Roadmap
 
 1. ✅ **Pass-through proxy** — forward and log every call
 2. ✅ **Purpose and blocking** — YAML policy, default deny, citations, fail closed, one customer per session
 3. ✅ **Minimization and detection** — field allow-lists at every depth, free-text masking, record limits, clean results and tool listings
-4. ⬜ **Evidence** — hash-chained log, `verify` command, full demo
+4. ✅ **Evidence** — hash-chained log with optional signing key, `verify`, anchors, verifiable retention, full demo
+
+After v1 (see the design doc): signed policy bundles and per-team enforcement sidecars, data-catalog tags instead of hand-listed fields, per-tenant evidence reports, and purpose tags that follow data into training sets.
 
 ## Data
 
