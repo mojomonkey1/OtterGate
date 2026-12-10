@@ -177,10 +177,10 @@ def test_serve_without_policy_or_purpose_does_not_start(tmp_path):
 def test_serve_with_a_missing_or_unknown_purpose_exits_with_a_clear_error(tmp_path):
     repo = ACME_POLICY.parent.parent
     missing = run_cli("serve", "--policy", str(tmp_path / "nope.yaml"), "--purpose", "refund_request",
-                      "--log", str(tmp_path / "a.jsonl"), cwd=repo)
+                      "--log", str(tmp_path / "a.jsonl"), "--unsigned-log", cwd=repo)
     assert missing.returncode == 2 and "policy file not found" in missing.stderr
     unknown = run_cli("serve", "--policy", str(ACME_POLICY), "--purpose", "admin",
-                      "--log", str(tmp_path / "a.jsonl"), cwd=repo)
+                      "--log", str(tmp_path / "a.jsonl"), "--unsigned-log", cwd=repo)
     assert unknown.returncode == 2 and "not in the policy" in unknown.stderr
 
 

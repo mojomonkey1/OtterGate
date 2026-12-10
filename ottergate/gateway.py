@@ -31,8 +31,8 @@ Logging rules (the log must never become a copy of personal data):
 from __future__ import annotations
 
 import contextlib
-import getpass
 import json
+import os
 import re
 import uuid
 from typing import Any
@@ -217,10 +217,22 @@ def _safe_field_names(names: list[str]) -> list[str]:
 
 
 def _default_operator() -> str:
+    """The OS account running OtterGate, looked up from its user ID.
+
+    Not getpass.getuser(): that reads LOGNAME/USER first, so anyone starting
+    OtterGate could make the audit log name someone else.
+    """
     try:
-        return getpass.getuser()
-    except Exception:  # noqa: BLE001 - no login name in some containers
-        return "unknown"
+        import pwd
+
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except (ImportError, KeyError):  # Windows, or a container with no passwd entry
+        try:
+            return f"uid:{os.geteuid()}"
+        except AttributeError:  # Windows has no uid: fall back to the login name
+            import getpass
+
+            return getpass.getuser()
 
 
 def check_session(policy: Policy, purpose: str, subject: str | None) -> Purpose:
@@ -346,9 +358,10 @@ def build_gateway(
         found = Masked()
 
         if result.is_error or name in active.text_tools:
-            if any(not isinstance(b, types.TextContent) for b in result.content):
+            blocks = [b for b in result.content if isinstance(b, types.TextContent)]
+            if len(blocks) != len(result.content):
                 raise Withhold("unreadable_result")
-            texts = [mask_value(b.text, found) for b in result.content]
+            texts = [mask_value(b.text, found) for b in blocks]
             structured = None
             if result.structured_content is not None:
                 if result.is_error:

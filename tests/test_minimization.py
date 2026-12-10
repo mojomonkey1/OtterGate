@@ -292,7 +292,9 @@ def test_ordinary_text_is_left_alone(raw):
 def test_masking_cannot_be_slowed_down_by_crafted_input(bomb):
     start = time.monotonic()
     mask_text(bomb, Masked())
-    assert time.monotonic() - start < 2.0
+    # Catastrophic backtracking takes minutes on inputs this size; 10s catches it without
+    # flaking on a slow CI machine. (Locally each case takes well under a second.)
+    assert time.monotonic() - start < 10.0
 
 
 def test_minimize_keeps_only_allowed_fields():

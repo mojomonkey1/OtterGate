@@ -2,6 +2,41 @@
 
 Every milestone gets the same review before it goes up for merge. Newest first.
 
+# Final review (v1.0.1)
+
+After v1.0 merged, a fresh review of everything: code, tests, dependencies and git history. No critical or high findings. Five medium and low issues were found and fixed, and every protection the tests had never exercised now has a test.
+
+## What was checked
+
+- **Code:** risky-call and hidden-character scans (clean; all Python is plain ASCII), a full type check with mypy (13 warnings, none a real bug, all fixed: now clean), and a search for unused code (none).
+- **Git history:** no keys, logs, secrets or real personal data were ever committed.
+- **Dependencies:** `requirements.lock` holds 37 packages, every one hash-locked; the direct pins match; CI on `main` passes with `--require-hashes`. The two unfamiliar names check out: `httpx2-jsfetch` is httpx2's WebAssembly add-on and only installs there, and `pywin32` only installs on Windows. No known vulnerabilities in the locked versions: the 2026 MCP SDK advisories (OAuth credential leak, schema-reference DoS, redirect disclosure) are all fixed before 2.3.0, the newest release, and mostly affect HTTP transports, not stdio. Starlette, python-multipart and PyJWT are locked past their 2026 fixes.
+- **Tests:** stable over repeated runs, no flaky tests; coverage measured at 89% before this review and 90% after, with the core files at 92 to 99%.
+
+## Findings and fixes
+
+| # | Finding | Severity | Fix |
+| --- | --- | --- | --- |
+| 1 | A named pipe (FIFO) planted at the log, policy or key path made OtterGate hang when opening it. Availability only, and only where others can create files (sticky folders like `/tmp`). | Medium | Files are opened non-blocking, the type is checked, and only then is the file used. Pipes are refused instantly. |
+| 2 | The operator name in the log came from environment variables (`LOGNAME`, `USER`), so it could be set to anyone. | Low to medium | The operator is the OS account behind the process's user ID. |
+| 3 | The log's lock file (and log) weren't owner-checked, so in a shared sticky folder another user could pre-create and hold the lock, and OtterGate would wait forever. | Low | The log and its lock file must belong to you (or root). |
+| 4 | `prune` crashed with a raw error on a malformed timestamp (reachable only on an unsigned log someone rebuilt). | Low | `verify` checks every timestamp is a real date, so `prune` refuses the log cleanly. The CLI now reports any unsafe or unreadable file in one line, never a traceback. |
+| 5 | `serve` ran with an unsigned log by default. | Low (design) | `serve` requires `--log-key`, unless `--unsigned-log` is passed to accept the risk explicitly. |
+
+## Test gaps closed
+
+New tests now cover protections that already existed but were never exercised: a crash inside the customer check, the tool server's connection dropping mid-call, results nested too deep to mask, tools with overly deep schemas, three policy rules for customer checks, a log with a huge last line, entries with mistyped or missing fields, files owned by another user (log, lock, key, policy; runs as root, skips otherwise), and the card checksum against real Visa, Mastercard, Amex, Discover, Diners and JCB test numbers.
+
+Two test outliers were fixed: the scanner slow-down test's limit went from 2 to 10 seconds (real catastrophic backtracking takes minutes, so it still catches it, without flaking on slow CI), and a test that accepted either of two errors now requires the specific one.
+
+## Mutation testing
+
+Every new protection was deliberately broken, and a test caught each one. The two pipe protections were first caught only by the test hanging, so those tests now fail after 5 seconds instead. Key protections from every earlier milestone were broken again and are still caught; one that was only backed by a second layer last time (text tools refusing non-text content) is now caught directly.
+
+## Known limits
+
+Unchanged from milestone 4, plus: on Windows the file permission, ownership and folder checks don't apply, and appends from several processes aren't locked against each other. The README says so.
+
 # Milestone 4: evidence, plus a whole-project review
 
 **Scope:** the hash-chained log, signing keys, `verify`, anchors, retention pruning, the new commands, `--tools-command`, and the CI workflow. Every earlier milestone was re-reviewed too: all earlier attack scripts re-run, key protections re-broken, and every claim in the docs checked against the code.

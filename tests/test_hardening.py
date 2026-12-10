@@ -174,5 +174,5 @@ async def test_audit_log_refuses_to_write_through_a_symlink(tmp_path):
 
 
 async def test_audit_log_refuses_a_directory(tmp_path):
-    with pytest.raises((PermissionError, IsADirectoryError)):
+    with pytest.raises(PermissionError, match="not a regular file"):
         AuditLog(tmp_path)

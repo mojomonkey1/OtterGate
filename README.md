@@ -130,10 +130,12 @@ Every decision is one JSON line, in a file only its owner can read. The log prov
 ### Tamper evidence
 
 - **Hash chain.** Every entry carries `seq` and `prev`, the SHA-256 of the entry before it. Changing, removing, reordering or inserting a line breaks the chain, and `verify` names the line.
-- **Signing key (recommended).** With `--log-key`, every entry also carries an HMAC. Someone who can edit the log but doesn't have the key can't rebuild a valid chain. Keep the key where OtterGate can read it but people who only read logs can't.
+- **Signing key (required by `serve`).** With `--log-key`, every entry also carries an HMAC. Someone who can edit the log but doesn't have the key can't rebuild a valid chain. `serve` refuses to start without a key unless you pass `--unsigned-log` to accept that risk on purpose. Keep the key where OtterGate can read it but people who only read logs can't.
 - **Anchors.** `verify` prints the head hash. Record it somewhere else (a ticket, another system); later, `verify --anchor HASH` proves nothing up to that point was removed or rewritten. Without a key, this is the only way to catch a log that was cut short.
 - **If the log can't be written, the session stops.** Every later call is refused rather than run unlogged.
 - **Several sessions can share one log**; appends are serialized with a lock file, so the chain never forks.
+- **The operator is the real OS account** running OtterGate, looked up from its user ID, so it can't be faked by setting environment variables.
+- **Planted files are refused, not trusted:** the log, its lock file, the key and the policy must be regular files (a symlink or named pipe is refused instantly), and the log, lock and key must belong to you.
 
 ```bash
 python -m ottergate keygen ottergate-log.key            # owner-only, never overwrites
@@ -154,7 +156,7 @@ audit:
 
 ## Connect a real agent
 
-`python -m ottergate serve` runs the gateway over stdio. Policy and purpose are required, and so is `--subject` for purposes locked to one customer: there are no defaults.
+`python -m ottergate serve` runs the gateway over stdio. Policy, purpose and a log signing key are required, and so is `--subject` for purposes locked to one customer: there are no defaults.
 
 By default it sits in front of the built-in Acme demo tools. To protect a real MCP tool server, pass the command that starts it with `--tools-command`; the tool server gets only a minimal, safe set of environment variables.
 
@@ -195,6 +197,10 @@ By default it sits in front of the built-in Acme demo tools. To protect a real M
 4. ✅ **Evidence** — hash-chained log with optional signing key, `verify`, anchors, verifiable retention, full demo
 
 After v1 (see the design doc): signed policy bundles and per-team enforcement sidecars, data-catalog tags instead of hand-listed fields, per-tenant evidence reports, and purpose tags that follow data into training sets.
+
+## Platform support
+
+OtterGate is built and tested on Linux and macOS. It runs on Windows, but with weaker protection there: the file permission, ownership and folder checks are POSIX-only, and appends from several processes aren't locked against each other (only within one process). Sixteen tests skip on Windows for those reasons. For anything beyond a demo, run it on Linux or macOS.
 
 ## Data
 

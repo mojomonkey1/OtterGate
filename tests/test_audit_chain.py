@@ -381,15 +381,17 @@ def test_demo_with_a_key(tmp_path):
 async def test_serve_can_front_a_separate_tool_server(tmp_path):
     from mcp import StdioServerParameters
 
+    key = tmp_path / "log.key"
+    generate_key(key)
     args = ["-m", "ottergate", "serve", "--policy", str(ACME_POLICY), "--purpose", "refund_request",
-            "--subject", "C-001", "--log", str(tmp_path / "a.jsonl"),
+            "--subject", "C-001", "--log", str(tmp_path / "a.jsonl"), "--log-key", str(key),
             "--tools-command", f"{sys.executable} -m ottergate.mock"]
     async with Client(StdioServerParameters(command=sys.executable, args=args, cwd=str(REPO))) as agent:
         result = await agent.call_tool("get_customer", {"customer_id": "C-001"})
         blocked = await agent.call_tool("export_customers", {"destination": "x"})
     assert sorted(json.loads(result.content[0].text)) == ["customer_id", "email", "name"]
     assert blocked.is_error
-    assert verify_log(tmp_path / "a.jsonl").ok
+    assert verify_log(tmp_path / "a.jsonl", key=load_key(key)).ok
 
 
 # --- Found in the milestone 4 review ----------------------------------------------

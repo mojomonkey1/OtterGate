@@ -122,13 +122,13 @@ Every decision OtterGate makes is written to an append-only log that proves what
 
 Each entry records:
 
-- at session start: the purpose, the customer, who launched the session, and the SHA-256 of the policy in force
+- at session start: the purpose, the customer, who launched the session (the OS account, which environment variables can't fake), and the SHA-256 of the policy in force
 - the tool called, the decision (allowed or blocked), the reason, and the outcome (ok, withheld, not forwarded, tool error)
 - the field names removed and what kinds of data were masked (never the values)
 - the obligation IDs and citations behind the decision
 - a timestamp, a sequence number, the SHA-256 hash of the previous entry, and a signature (HMAC) when a key is configured
 
-Because each entry includes the previous entry's hash, changing, removing or reordering any line breaks the chain. `ottergate verify` walks it and names the broken line. A signing key stops someone who can edit the file from rebuilding the whole chain, and recording the head hash elsewhere (an anchor) proves later that nothing was cut off the end.
+Because each entry includes the previous entry's hash, changing, removing or reordering any line breaks the chain. `ottergate verify` walks it and names the broken line. A signing key stops someone who can edit the file from rebuilding the whole chain (`serve` requires one unless you explicitly opt out), and recording the head hash elsewhere (an anchor) proves later that nothing was cut off the end.
 
 **Retention.** Logs are kept for 90 days by default. The setting lives in the policy file, so Privacy and Legal own it. `ottergate prune` removes older entries, refuses to touch a log that fails verification, and records exactly what it removed, so retention can't be used to hide a deletion.
 

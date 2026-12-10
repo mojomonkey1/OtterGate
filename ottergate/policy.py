@@ -299,7 +299,10 @@ def load_policy(path: str | os.PathLike) -> Policy:
     file can't be swapped between the check and the read."""
     path = Path(path)
     try:
-        with open(path, "rb") as f:
+        # O_NONBLOCK: a named pipe planted at the policy path can't make the
+        # open hang; the file-type check right after refuses it.
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as f:
             _check_file_access(os.fstat(f.fileno()), path)
             data = f.read(MAX_POLICY_BYTES + 1)
     except FileNotFoundError:
