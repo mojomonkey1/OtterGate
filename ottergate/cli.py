@@ -1,17 +1,26 @@
-"""Command line: `python -m ottergate serve` or `python -m ottergate demo`."""
+"""Command line: `python -m ottergate <command>`.
+
+  serve    run the gateway over stdio for an MCP client
+  demo     play the refund-agent scenario, then prove the log is tamper-evident
+  verify   check an audit log's hash chain (and MACs, with --log-key)
+  prune    remove audit entries older than the policy's retention period
+  keygen   create a new secret key for signing the audit log
+"""
 
 from __future__ import annotations
 
 import argparse
 import json
 import logging
+import shlex
 import sys
+import tempfile
 from pathlib import Path
 
 import anyio
-from mcp import Client, stdio_server
+from mcp import Client, StdioServerParameters, stdio_server
 
-from ottergate.audit import AuditLog, is_ottergate_log
+from ottergate.audit import AuditLog, AuditLogError, generate_key, is_ottergate_log, load_key, prune, verify_log
 from ottergate.gateway import build_gateway, check_session
 from ottergate.mock.acme import build_acme_server
 from ottergate.policy import PolicyError, load_policy
@@ -64,33 +73,61 @@ def configure_logging() -> None:
     logging.basicConfig(level=logging.WARNING, handlers=[handler], force=True)
 
 
-async def serve(log_path: Path, policy_path: Path, purpose: str, subject: str | None = None) -> None:
-    """Run OtterGate over stdio, in front of the Acme mock tools.
+def _tool_server(tools_command: str | None):
+    """The tool server to protect: a command to launch over stdio, or the Acme mock."""
+    if not tools_command:
+        return build_acme_server()
+    parts = shlex.split(tools_command)
+    if not parts:
+        raise SystemExit("ottergate: --tools-command is empty")
+    return StdioServerParameters(command=parts[0], args=parts[1:])
+
+
+def _key(path: Path | None) -> bytes | None:
+    return load_key(path) if path else None
+
+
+async def serve(log_path: Path, policy_path: Path, purpose: str, subject: str | None = None,
+                key_path: Path | None = None, tools_command: str | None = None) -> None:
+    """Run OtterGate over stdio, in front of a tool server.
 
     Policy and purpose have no defaults: OtterGate never starts without a
-    deliberate choice of both. A bad policy stops it before it serves anything.
+    deliberate choice of both. A bad policy, key or log stops it before it
+    serves anything.
     """
     configure_logging()
     policy = load_policy(policy_path)
-    gateway = build_gateway(build_acme_server(), AuditLog(log_path), policy=policy, purpose=purpose, subject=subject)
+    check_session(policy, purpose, subject)
+    audit = AuditLog(log_path, key=_key(key_path))
+    gateway = build_gateway(_tool_server(tools_command), audit, policy=policy, purpose=purpose, subject=subject)
     async with stdio_server() as (read, write):
         await gateway.run(read, write, gateway.create_initialization_options())
 
 
+def _show_report(report, label: str) -> None:
+    if report.ok:
+        print(f"{label}: OK, {report.entries} entries, chain intact. Head: {report.head}")
+    else:
+        print(f"{label}: BROKEN at line {report.line}: {report.problem}")
+    for note in report.notes:
+        print(f"  note: {note}")
+
+
 async def demo(log_path: Path, policy_path: Path = DEMO_POLICY, purpose: str = DEMO_PURPOSE,
-               subject: str | None = DEMO_SUBJECT) -> None:
-    """Play the refund-agent script through the gateway and show what happened."""
+               subject: str | None = DEMO_SUBJECT, key_path: Path | None = None) -> None:
+    """Play the refund-agent script through the gateway, then prove the log can't be quietly edited."""
     configure_logging()
-    # Load and check everything before touching the log, so a bad policy never clears it.
+    # Load and check everything before touching the log, so a bad policy or key never clears it.
     policy = load_policy(policy_path)
     if policy.purpose(purpose).subject is None:
         subject = None
     check_session(policy, purpose, subject)
+    key = _key(key_path)
     if log_path.exists():
         if not is_ottergate_log(log_path):
             raise SystemExit(f"Refusing to overwrite {log_path}: it isn't an OtterGate audit log.")
         log_path.unlink()
-    audit = AuditLog(log_path)
+    audit = AuditLog(log_path, key=key)
     gateway = build_gateway(build_acme_server(), audit, policy=policy, purpose=purpose, subject=subject)
 
     print(f"Purpose: {purpose}   Customer: {subject or '-'}   (policy {policy.sha256[:12]})\n")
@@ -119,31 +156,90 @@ async def demo(log_path: Path, policy_path: Path = DEMO_POLICY, purpose: str = D
             note = f"  ({', '.join(notes)})" if notes else ""
             print(f"{label:38} {status:8} {len(fields):2} fields{note}: {', '.join(fields)}")
 
-    print(f"\nAudit log: {log_path} ({len(audit.entries())} entries)")
+    print(f"\nAudit log: {log_path}\n")
+    _show_report(verify_log(log_path, key=key), "verify")
+
+    # Step 7: someone edits the log to make the blocked export look allowed.
+    with tempfile.TemporaryDirectory() as scratch:
+        forged = Path(scratch) / "forged.jsonl"
+        lines = log_path.read_bytes().splitlines(keepends=True)
+        for i, line in enumerate(lines):
+            if b'"tool":"export_customers"' in line:
+                lines[i] = line.replace(b'"decision":"blocked"', b'"decision":"allowed"')
+                print(f"\nEditing a copy: line {i + 1} changed from blocked to allowed...")
+                break
+        forged.write_bytes(b"".join(lines))
+        forged.chmod(0o600)
+        _show_report(verify_log(forged, key=key), "verify")
+
+
+def run_verify(log_path: Path, key_path: Path | None, anchor: str | None) -> int:
+    report = verify_log(log_path, key=_key(key_path), anchor=anchor)
+    _show_report(report, str(log_path))
+    return 0 if report.ok else 1
+
+
+def run_prune(log_path: Path, policy_path: Path, key_path: Path | None) -> int:
+    policy = load_policy(policy_path)
+    days = policy.audit.retention_days
+    removed = prune(AuditLog(log_path, key=_key(key_path)), days)
+    print(f"{log_path}: removed {removed} entries older than {days} days" if removed
+          else f"{log_path}: nothing older than {days} days")
+    return 0
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="ottergate", description="A privacy gateway for AI agents.")
     commands = parser.add_subparsers(dest="command", required=True)
+    key_help = "secret key file for signing the audit log (see `ottergate keygen`)"
 
     serve_cmd = commands.add_parser("serve", help="run the gateway over stdio for an MCP client")
     serve_cmd.add_argument("--policy", type=Path, required=True, help="policy file (YAML)")
     serve_cmd.add_argument("--purpose", required=True, help="purpose name from the policy")
     serve_cmd.add_argument("--subject", help="the one customer ID this session may touch (required if the purpose is bound)")
     serve_cmd.add_argument("--log", type=Path, default=DEFAULT_LOG, help="audit log path (JSONL)")
+    serve_cmd.add_argument("--log-key", type=Path, help=key_help)
+    serve_cmd.add_argument("--tools-command", help="command that starts the MCP tool server to protect "
+                                                   "(default: the built-in Acme demo tools)")
 
     demo_cmd = commands.add_parser("demo", help="play the refund-agent scenario")
     demo_cmd.add_argument("--policy", type=Path, default=DEMO_POLICY, help="policy file (YAML)")
     demo_cmd.add_argument("--purpose", default=DEMO_PURPOSE, help="purpose name from the policy")
     demo_cmd.add_argument("--subject", default=DEMO_SUBJECT, help="the one customer ID this session may touch")
     demo_cmd.add_argument("--log", type=Path, default=DEFAULT_LOG, help="audit log path (JSONL)")
+    demo_cmd.add_argument("--log-key", type=Path, help=key_help)
+
+    verify_cmd = commands.add_parser("verify", help="check an audit log's hash chain")
+    verify_cmd.add_argument("--log", type=Path, default=DEFAULT_LOG, help="audit log path (JSONL)")
+    verify_cmd.add_argument("--log-key", type=Path, help="key file, to check entry MACs too")
+    verify_cmd.add_argument("--anchor", help="a head hash recorded earlier; fails if that entry is gone")
+
+    prune_cmd = commands.add_parser("prune", help="remove entries older than the policy's retention period")
+    prune_cmd.add_argument("--policy", type=Path, required=True, help="policy file (YAML), for retention_days")
+    prune_cmd.add_argument("--log", type=Path, default=DEFAULT_LOG, help="audit log path (JSONL)")
+    prune_cmd.add_argument("--log-key", type=Path, help=key_help)
+
+    keygen_cmd = commands.add_parser("keygen", help="create a new log signing key (never overwrites)")
+    keygen_cmd.add_argument("path", type=Path)
 
     args = parser.parse_args()
-    command = serve if args.command == "serve" else demo
     try:
-        anyio.run(command, args.log, args.policy, args.purpose, args.subject)
-    except PolicyError as err:
+        if args.command == "serve":
+            anyio.run(serve, args.log, args.policy, args.purpose, args.subject, args.log_key, args.tools_command)
+        elif args.command == "demo":
+            anyio.run(demo, args.log, args.policy, args.purpose, args.subject, args.log_key)
+        elif args.command == "verify":
+            raise SystemExit(run_verify(args.log, args.log_key, args.anchor))
+        elif args.command == "prune":
+            raise SystemExit(run_prune(args.log, args.policy, args.log_key))
+        elif args.command == "keygen":
+            generate_key(args.path)
+            print(f"Wrote a new key to {args.path} (owner-only). Keep it away from anyone who only reads logs.")
+    except (PolicyError, AuditLogError) as err:
         print(f"ottergate: {err}", file=sys.stderr)
+        raise SystemExit(2) from None
+    except FileExistsError:
+        print(f"ottergate: {args.path} already exists; keygen never overwrites a key", file=sys.stderr)
         raise SystemExit(2) from None
 
 
