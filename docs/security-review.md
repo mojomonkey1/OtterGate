@@ -2,6 +2,35 @@
 
 Every milestone gets the same review before it goes up for merge. Newest first.
 
+# Code review checklist (v1.1.0)
+
+The whole codebase (code, tests, policy, CI, docs and all git history) checked against a standard seven-point checklist. Several items describe web apps; OtterGate has no web server, database, HTML or login, so for those the question asked was "what's this project's version of that risk?"
+
+| # | Category | Result |
+| --- | --- | --- |
+| 1 | Hardcoded secrets and credentials | **Clean.** No keys, tokens or passwords in code, config, CI or any of the 22 commits of history; no key, log or credential file ever committed. The only "secrets" are obviously fake test values (`b"k" * 32`, `hunter2` as leak bait). |
+| 2 | Injection (SQL, command, etc.) | **Clean.** No SQL. `--tools-command` is split into an argument list and launched without a shell, so `;`, `&&`, `$(...)` and `|` stay literal (tested). YAML uses a strict safe loader; log lines are JSON-encoded, so a newline can't forge an entry. |
+| 3 | Broken access control and IDOR | **Three found, fixed.** (A) The same order could be refunded repeatedly: 10 refunds of a $49.99 order went through. (C) A purpose with no customer lock loaded silently and could read every customer. Plus the demo tool server didn't cap total refunds per order. |
+| 4 | Cross-site scripting | **Not applicable**: OtterGate renders no HTML or JavaScript. Tool results go to the agent as JSON text. The README now warns that an agent app rendering tool output as raw HTML must escape it. |
+| 5 | Authentication and session weaknesses | **Three found, fixed.** (B) No rate limit: 500 calls in one session were allowed. (D) Sessions never expired. (E) Any local account could start a session for any purpose and customer. No passwords or reset flows exist; the HMAC key is compared in constant time. |
+| 6 | Outdated or vulnerable dependencies | **Clean.** `mcp` 2.3.0 is the latest release; every locked package is past its known 2026 CVE fixes; all 37 are hash-pinned. |
+| 7 | Misconfiguration and missing guardrails | **Three found, fixed.** (F) CI upgraded pip and built the package with downloads that weren't hash-checked. (G) Tool arguments weren't checked against the tool's schema before forwarding. (H) The build backend wasn't pinned. Debug is off; CORS and security headers don't apply (no HTTP). |
+
+## Fixes
+
+| Finding | Fix |
+| --- | --- |
+| A. Repeated refunds | `limits.max_calls_per_tool` per purpose (Acme: one refund per session); the demo tool server also refuses refunds beyond what's left on the order. |
+| B. No rate limit | `limits.max_calls_per_session`, counting blocked attempts too. Defaults (200) apply even if a purpose sets none. |
+| C. Unlocked purposes | A purpose without a `subject` must give an `unscoped_reason`; such sessions are flagged `unscoped` in the log. |
+| D. Sessions never expire | `limits.max_session_minutes` (default 60). |
+| E. Anyone could start a session | Optional `allowed_operators`, checked against the real OS account. |
+| F. Unchecked CI downloads | CI installs only `requirements.lock` with `--require-hashes`; no pip upgrade, no package build. |
+| G. No argument validation | Required fields, types (a boolean is not a number), `anyOf` and `enum` are checked against the tool's schema; failures are blocked as `invalid_arguments`. |
+| H. Unpinned build backend | `setuptools==84.2.1`. |
+
+Each fix has tests (`tests/test_checklist.py`, 27 tests), and each of the 10 new protections was deliberately broken and caught. The attack script that found A to C was re-run: one refund out of ten tries, lookups stop at the session limit, and an unlocked purpose loads only with a written reason. Every earlier attack still fails.
+
 # Final review (v1.0.1)
 
 After v1.0 merged, a fresh review of everything: code, tests, dependencies and git history. No critical or high findings. Five medium and low issues were found and fixed, and every protection the tests had never exercised now has a test.

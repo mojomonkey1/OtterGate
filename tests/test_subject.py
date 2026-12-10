@@ -129,6 +129,21 @@ async def test_look_alike_customer_ids_are_blocked(audit, acme_policy, trick):
 async def test_missing_customer_argument_is_blocked(audit, acme_policy):
     async with Client(session(audit, acme_policy)) as agent:
         result = await agent.call_tool("get_customer", {})
+    assert_blocked(result, audit, "invalid_arguments")  # required by the tool's schema
+
+
+async def test_missing_customer_argument_is_blocked_even_if_the_schema_allows_it(audit, acme_policy):
+    async def list_tools(ctx, params):
+        loose = {"type": "object", "properties": {"customer_id": {"type": "string"}}}  # nothing required
+        return types.ListToolsResult(tools=[types.Tool(name=n, input_schema=loose) for n in
+                                            ("get_ticket", "get_customer", "get_order", "issue_refund")])
+
+    async def call_tool(ctx, params):
+        return types.CallToolResult(content=[types.TextContent(type="text", text="{}")])
+
+    loose_server = Server("loose", on_list_tools=list_tools, on_call_tool=call_tool)
+    async with Client(session(audit, acme_policy, downstream=loose_server)) as agent:
+        result = await agent.call_tool("get_customer", {})
     assert_blocked(result, audit, "other_subject")
 
 

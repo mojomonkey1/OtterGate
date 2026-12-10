@@ -27,6 +27,7 @@ purposes:
   {purpose}:
     description: Test purpose
     legal_basis: test
+    unscoped_reason: Test purpose that only reads synthetic demo data.
     allowed_tools: [{tool_list}]
     text_tools: [{tool_list}]
     obligations:
