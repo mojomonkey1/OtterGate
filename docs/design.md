@@ -171,7 +171,7 @@ The point is that privacy teams stop reviewing every agent one by one. They revi
 
 ## Decisions
 
-All five design questions are settled, and the sections above reflect each answer.
+All seven design questions are settled, and the sections above reflect each answer.
 
 | Question | Decision |
 | --- | --- |
@@ -180,6 +180,8 @@ All five design questions are settled, and the sections above reflect each answe
 | Does the agent see why a call was blocked? | No. The agent gets a generic denial and the reason lives only in the audit log. Users who need to know contact IT. |
 | How long is the audit log kept? | 90 days by default. Privacy and Legal can change the setting. |
 | Can purpose tags follow data into training sets and support deletion requests? | Yes, as an extension after v1. |
+| Can one session touch more than one customer's records? | No. The operator names one customer at session start, and every tool must prove each call is about that customer. |
+| Is the session's customer ID logged? | Yes, once at session start, so "what did agents do with this customer's data?" can be answered for an access request. Other customers' IDs are never logged. Logging it is acceptable because access to the logs themselves is restricted. |
 
 ## Build plan
 
