@@ -1,6 +1,6 @@
 [project]
 name = "ottergate"
-version = "0.2.1"
+version = "0.3.0"
 description = "A privacy gateway for AI agents: purpose limitation and data minimization on MCP tool calls."
 readme = "README.md"
 requires-python = ">=3.12"

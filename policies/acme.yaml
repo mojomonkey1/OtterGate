@@ -5,11 +5,15 @@
 # deny it. Engineers can't widen a purpose without that approval.
 #
 # Rules: default deny. A tool or field not listed here is not allowed.
+# - allowed_tools: what the agent may call.
+# - allowed_fields: per tool, the only result fields the agent sees. Nested
+#   fields are listed with dots (items.sku); anything not listed is dropped at
+#   every depth. Emails, phone numbers, card numbers and SSNs inside allowed
+#   fields are masked.
+# - max_records_per_call: results with more records than this are withheld.
+# - subject: the one customer a session may touch.
 # Citations are short labels and need privacy counsel review before anyone
 # relies on them.
-#
-# allowed_fields and max_records_per_call are loaded and validated now, and
-# enforced from milestone 3.
 
 version: 1
 
@@ -21,7 +25,7 @@ purposes:
     allowed_fields:
       get_ticket: [ticket_id, customer_id, order_id, subject, body]
       get_customer: [customer_id, name, email]
-      get_order: [order_id, customer_id, items, total, status, payment_last4]
+      get_order: [order_id, customer_id, items.sku, items.qty, items.price, total, status, payment_last4]
       issue_refund: [refund_id, order_id, amount, status]
     max_records_per_call: 1
     # One customer per session. The operator names the customer at start
@@ -49,7 +53,7 @@ purposes:
     legal_basis: contract            # GDPR Art. 6(1)(b)
     allowed_tools: [get_order]
     allowed_fields:
-      get_order: [order_id, items, status]
+      get_order: [order_id, items.sku, items.qty, status]
     max_records_per_call: 1
     subject:
       field: customer_id

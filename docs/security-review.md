@@ -2,6 +2,48 @@
 
 Every milestone gets the same review before it goes up for merge. Newest first.
 
+# Milestone 3: minimization and detection
+
+**Scope:** field allow-lists, free-text masking, record limits, result rebuilding, tool-listing cleanup, and the policy changes behind them. Reviewed as an attacker: a malicious ticket author, a confused or manipulated agent, and a buggy or compromised tool server.
+
+## What was checked and came back clean
+
+- **Same scans as before.** No new dependencies (new imports are the standard library's `re` and `unicodedata`), no risky calls, no hidden characters, versions in sync (0.3.0), file permissions unchanged.
+- **No slow-down attacks on the scanner.** Every pattern uses bounded repetition. Crafted inputs up to 200,000 characters (long digit runs, separator floods, `@` floods) each finish in well under two seconds, with a test that fails if they don't.
+- **Size and depth bombs are refused, not processed:** results over 1 MB, nesting deeper than 64 levels, arguments over 64 KB, and tool schemas over 64 KB or 32 levels.
+- **End to end over stdio:** a real MCP client sees 3 customer fields, and the injected email in the ticket arrives masked.
+
+## Findings and fixes
+
+Each was confirmed with a probe before the fix and has a test now.
+
+| # | Finding | Severity | Fix |
+| --- | --- | --- | --- |
+| 1 | Zero-width characters inside a card number or email hid it from the scanner. | High | Invisible and control characters are stripped from all text before scanning, and from what the agent sees. |
+| 2 | Card numbers written with slashes (`4111/1111/...`) weren't detected. | Medium | Slashes are separators; slash-written dates are still left alone. |
+| 3 | An allowed field holding an object or list (like `items`) passed everything inside it, so a name and address could ride along. | High | Default deny at every depth: nested fields must be listed with dots (`items.sku`); anything else is dropped. |
+| 4 | Non-standard JSON (`NaN`, `Infinity`) passed through, and a huge integer was withheld under the wrong reason. | Low | Both are withheld as `unreadable_result`. |
+| 5 | Tool input schemas passed through with remote references (`$ref`, `$schema`) a client might fetch, and with terminal control characters. | Medium | Schemas are copied without `$`-keywords, with clean, capped strings; oversized schemas hide the tool. |
+| 6 | Tool annotations passed through, so a tool server could mark a destructive tool "read-only" and a client might skip asking the user. | Medium | Tool listings are rebuilt with name, title, description and the cleaned schema only. |
+| 7 | Result metadata (`_meta`), content annotations and extra content blocks could carry data past the minimizer. | Medium | Every result is rebuilt from scratch; nothing from the original passes unless it was checked. |
+| 8 | No limit on argument size. | Low | Arguments over 64 KB are blocked before the tool. |
+| 9 | Argument names declared by the tool server were logged as-is, so a hostile server could put data in a name. | Low | Only ordinary-looking names are logged; the rest are counted. |
+
+## Mutation testing
+
+24 protections were deliberately broken, one at a time. Four weren't caught at first:
+
+- **Masking inside nested fields** and **a crash while shaping a result:** real gaps in the tests. Targeted tests were added, and both are caught now.
+- **Masking whole-field card numbers and SSNs:** an extra layer; the general masking step catches them anyway.
+- **Refusing non-text content in text tools:** with the check removed, the crash safeguard still withholds the result. Kept as a second layer.
+
+## Known limits, stated plainly
+
+- **Pattern-based detection.** Spelled-out data ("ada at example dot com"), names and street addresses in free text aren't detected. The field allow-list is the main control; masking is the backstop. A classifier was ruled out in the design doc for being hard to explain to an auditor.
+- **Tool descriptions can still contain instructions** ("tool poisoning"). They're cleaned of control characters and capped, and only allowed tools are shown, but the words themselves pass through. Reviewing tool descriptions should be part of approving a purpose.
+- **Arguments aren't masked.** Personal data the agent sends *to* a tool (say, in a refund reason) reaches that tool. Masking arguments would break legitimate lookups.
+- **Record counting needs a marker field.** Records without the marker (here, `customer_id`) aren't counted, but nested objects only keep sub-fields the policy lists, which limits what an uncounted record could carry.
+
 # Milestone 2.1: one customer per session
 
 **Scope:** subject binding in the policy and gateway, the `--subject` option, and the demo.

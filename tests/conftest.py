@@ -15,7 +15,11 @@ def anyio_backend():
 
 
 def policy_allowing(*tools: str, purpose: str = "testing") -> Policy:
-    """A one-purpose policy that allows exactly `tools`."""
+    """A one-purpose policy that allows exactly `tools`, as plain-text tools.
+
+    Plain-text tools pass whole results through (after masking), which suits
+    tests about plumbing and logging rather than field minimization.
+    """
     tool_list = ", ".join(tools)
     return parse_policy(f"""
 version: 1
@@ -24,10 +28,14 @@ purposes:
     description: Test purpose
     legal_basis: test
     allowed_tools: [{tool_list}]
+    text_tools: [{tool_list}]
     obligations:
       - id: test-pl
         cite: "Test citation, purpose limitation"
         principle: purpose_limitation
+      - id: test-dm
+        cite: "Test citation, data minimisation"
+        principle: data_minimization
 """.encode())
 
 

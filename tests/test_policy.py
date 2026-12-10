@@ -18,11 +18,16 @@ purposes:
     allowed_tools: [get_order, issue_refund]
     allowed_fields:
       get_order: [order_id, total]
+      issue_refund: [refund_id, status]
     max_records_per_call: 1
+    record_field: order_id
     obligations:
       - id: gdpr-5-1-b
         cite: "GDPR Art. 5(1)(b), purpose limitation"
         principle: purpose_limitation
+      - id: gdpr-5-1-c
+        cite: "GDPR Art. 5(1)(c), data minimisation"
+        principle: data_minimization
 """
 
 
@@ -62,6 +67,12 @@ def test_policy_objects_cannot_be_changed_after_loading():
     ((b"get_order: [order_id, total]", b"get_customer: [name]"), "fields for a tool the purpose can't use"),
     ((b"principle: purpose_limitation", b"principle: vibes"), "unknown principle"),
     ((b"principle: purpose_limitation", b"principle: data_minimization"), "no purpose_limitation citation"),
+    ((b"principle: data_minimization", b"principle: purpose_limitation"), "no data_minimization citation"),
+    ((b"      issue_refund: [refund_id, status]\n", b""), "allowed tool with no field list"),
+    ((b"get_order: [order_id, total]", b"get_order: [order_id, order_id]"), "duplicate field"),
+    ((b"get_order: [order_id, total]", b"get_order: [order_id, Total-Due]"), "invalid field name"),
+    ((b"    record_field: order_id\n", b""), "record limit with nothing to count"),
+    ((b"    record_field: order_id\n", b"    record_field: order_id\n    text_tools: [get_order]\n"), "tool in both field list and text tools"),
     ((b"refund_request:", b"Refund Request:"), "purpose name not snake_case"),
     ((b"max_records_per_call: 1", b"max_records_per_call: 1\n    allowed_tool: [export_customers]"), "extra field beside valid ones"),
     ((b"version: 1", b"version: 1\nadmin_override: true"), "extra top-level field"),
@@ -83,6 +94,7 @@ def test_duplicate_keys_are_refused_not_silently_overwritten():
     description: Same name, wider access
     legal_basis: contract
     allowed_tools: [export_customers]
+    text_tools: [export_customers]
     obligations:
       - id: x
         cite: x

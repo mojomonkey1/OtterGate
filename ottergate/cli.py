@@ -111,7 +111,13 @@ async def demo(log_path: Path, policy_path: Path = DEMO_POLICY, purpose: str = D
             except (json.JSONDecodeError, AttributeError):
                 fields = []
             status = "ERROR" if result.is_error else "allowed"
-            print(f"{label:38} {status:8} {len(fields):2} fields: {', '.join(fields)}")
+            notes = []
+            if entry.get("removed_field_count"):
+                notes.append(f"{entry['removed_field_count']} removed")
+            for kind, count in sorted(entry.get("masked", {}).items()):
+                notes.append(f"{count} {kind} masked")
+            note = f"  ({', '.join(notes)})" if notes else ""
+            print(f"{label:38} {status:8} {len(fields):2} fields{note}: {', '.join(fields)}")
 
     print(f"\nAudit log: {log_path} ({len(audit.entries())} entries)")
 
