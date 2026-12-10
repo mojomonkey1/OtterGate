@@ -1,4 +1,47 @@
-# Security review: milestone 1
+# Security reviews
+
+Every milestone gets the same review before it goes up for merge. Newest first.
+
+# Milestone 2: purpose and blocking
+
+**Scope:** the policy loader, purpose enforcement in the gateway, the CLI, the shipped policy, and the dependency list. Milestone 1 code was re-checked too.
+
+## What was checked and came back clean
+
+- **No backdoors or hidden behavior.** Same scan as milestone 1: no network calls, subprocesses, `eval`/`exec`, unsafe deserialization, secrets, or hidden Unicode. YAML is parsed only with a strict subclass of PyYAML's `SafeLoader`, so it can't build Python objects (tested with a `!!python/object` payload).
+- **Policy bypass attempts all failed.** Tool-name tricks were all blocked and none of the names were logged: different capitals, a trailing space, a look-alike hyphen, a Cyrillic "o", a hidden null character, a path, and an empty name.
+- **No hidden capabilities.** The agent can't reach the tool server's resources or prompts through OtterGate; only tools pass through, and only the allowed ones.
+- **Every protection has a test that catches its removal.** Each protection was deliberately broken, one at a time, and the suite run against it. Two removals went uncaught at first, and the tests were fixed: the typo test was passing only because the misspelling also left a required field missing, and the alias check has a second layer behind it, so both layers had to go before a test failed. After the fixes, every removal is caught.
+- **Dependencies are genuine.** Every installed file for `mcp`, `mcp-types`, `pydantic`, `anyio` and `PyYAML` matches its install hash.
+
+## Findings and fixes
+
+| # | Finding | Severity | Fix |
+| --- | --- | --- | --- |
+| 1 | The audit log followed symlinks: a link planted at the log path made OtterGate append to, and re-permission, whatever file it pointed at. **Present since milestone 1 and missed in that review.** | Medium | The log is opened with `O_NOFOLLOW`, must be a regular file, and permissions are set on the open file itself. |
+| 2 | A policy file in a folder other users can write to was accepted. They could swap it for their own. | Medium | The policy's folder, and the real folder behind a symlink, must not be writable by others (sticky folders like `/tmp` are allowed). The file must be owned by you or root. |
+| 3 | `pydantic` and `anyio` are imported directly but were only pulled in indirectly, unpinned. | Low | Pinned exactly. A new test fails if any third-party import isn't pinned, or if an installed version doesn't match its pin. |
+
+## Built in from the start
+
+These were designed in, not found later, and each has tests:
+
+- **Strict policy parsing:** no unknown fields, no duplicate keys (plain YAML silently keeps the last one), no anchors or aliases (memory bombs), a size limit, strict types (`"1"` is not `1`).
+- **Fail closed:** no policy or purpose, no start. A crash inside the policy check blocks the call.
+- **Least visibility:** the agent is only shown tools its purpose allows.
+- **No reasons to the agent:** blocked calls get a generic message, so the agent can't learn where the edges are.
+- **Argument stripping:** arguments a tool doesn't declare are removed before forwarding.
+- **Policy check on the open file:** permissions are checked on the file actually read, so it can't be swapped in between.
+
+## Known gaps, carried forward
+
+- **Cross-customer access.** A `refund_request` session for Ada can still call `get_customer` for another customer. Purpose limitation is enforced per tool, not per person. Milestone 3 will bind a session to one data subject.
+- **Field-level minimization and record limits** are loaded and validated but not enforced until milestone 3.
+- **Tool descriptions pass through unchanged.** A malicious tool server could put instructions in a description ("tool poisoning"). Only allowed tools are shown, which limits this, but descriptions aren't sanitized.
+- **Hash-locked installs** still need a build with network access (`uv lock`).
+
+
+# Milestone 1: pass-through proxy
 
 Before building policy enforcement on top of the milestone 1 proxy, I reviewed it the way I'd review any privacy control: read every line, test every assumption, and treat anything the agent sends as hostile.
 

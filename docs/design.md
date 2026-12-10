@@ -70,19 +70,24 @@ purposes:
   refund_request:
     description: Process a refund for a specific order
     legal_basis: contract            # GDPR Art. 6(1)(b)
-    allowed_tools: [get_order, get_customer, issue_refund]
+    allowed_tools: [get_ticket, get_customer, get_order, issue_refund]
     allowed_fields:
       get_customer: [customer_id, name, email]
       get_order: [order_id, items, total, payment_last4]
     max_records_per_call: 1
     obligations:
-      - id: gdpr-5-1-c
-        cite: "GDPR Art. 5(1)(c), data minimisation"
       - id: gdpr-5-1-b
         cite: "GDPR Art. 5(1)(b), purpose limitation"
+        principle: purpose_limitation
       - id: ccpa-1798-100-c
         cite: "CCPA §1798.100(c), reasonably necessary and proportionate"
+        principle: purpose_limitation
+      - id: gdpr-5-1-c
+        cite: "GDPR Art. 5(1)(c), data minimisation"
+        principle: data_minimization
 ```
+
+Each obligation names the principle it enforces, so a blocked tool cites purpose-limitation clauses and a trimmed field cites data-minimization clauses.
 
 Three design choices matter here:
 

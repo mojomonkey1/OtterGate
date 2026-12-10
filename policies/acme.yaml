@@ -1,0 +1,51 @@
+# OtterGate policy for the Acme Support demo tools.
+#
+# Who owns this file: the owning product team requests a purpose and explains
+# what data it needs and why. Privacy and Legal verify the need and approve or
+# deny it. Engineers can't widen a purpose without that approval.
+#
+# Rules: default deny. A tool or field not listed here is not allowed.
+# Citations are short labels and need privacy counsel review before anyone
+# relies on them.
+#
+# allowed_fields and max_records_per_call are loaded and validated now, and
+# enforced from milestone 3.
+
+version: 1
+
+purposes:
+  refund_request:
+    description: Process a refund for a specific order raised in a support ticket
+    legal_basis: contract            # GDPR Art. 6(1)(b)
+    allowed_tools: [get_ticket, get_customer, get_order, issue_refund]
+    allowed_fields:
+      get_ticket: [ticket_id, customer_id, order_id, subject, body]
+      get_customer: [customer_id, name, email]
+      get_order: [order_id, customer_id, items, total, status, payment_last4]
+      issue_refund: [refund_id, order_id, amount, status]
+    max_records_per_call: 1
+    obligations:
+      - id: gdpr-5-1-b
+        cite: "GDPR Art. 5(1)(b), purpose limitation"
+        principle: purpose_limitation
+      - id: ccpa-1798-100-c
+        cite: "CCPA §1798.100(c), reasonably necessary and proportionate"
+        principle: purpose_limitation
+      - id: gdpr-5-1-c
+        cite: "GDPR Art. 5(1)(c), data minimisation"
+        principle: data_minimization
+
+  order_status:
+    description: Tell a customer where their order is
+    legal_basis: contract            # GDPR Art. 6(1)(b)
+    allowed_tools: [get_order]
+    allowed_fields:
+      get_order: [order_id, items, status]
+    max_records_per_call: 1
+    obligations:
+      - id: gdpr-5-1-b
+        cite: "GDPR Art. 5(1)(b), purpose limitation"
+        principle: purpose_limitation
+      - id: gdpr-5-1-c
+        cite: "GDPR Art. 5(1)(c), data minimisation"
+        principle: data_minimization

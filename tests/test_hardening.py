@@ -17,14 +17,11 @@ from ottergate.audit import is_ottergate_log
 from ottergate.cli import StripExceptionDetails, demo
 from ottergate.mock.acme import build_acme_server
 
+from conftest import policy_allowing
+
 pytestmark = pytest.mark.anyio
 
 SECRET = "db-password=hunter2"
-
-
-@pytest.fixture
-def anyio_backend():
-    return "asyncio"
 
 
 @pytest.fixture
@@ -39,7 +36,7 @@ def tool_calls(audit):
 # Finding 1: the log was readable by every user on the machine.
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
-async def test_log_file_is_owner_only(audit):
+async def test_log_file_is_owner_only(audit, open_policy):
     assert stat.S_IMODE(os.stat(audit.path).st_mode) == 0o600
 
 
@@ -54,8 +51,8 @@ async def test_existing_loose_log_is_tightened(tmp_path):
 
 # Finding 2: an agent could smuggle personal data into the log as an argument name.
 
-async def test_undeclared_argument_names_are_counted_not_logged(audit):
-    async with Client(build_gateway(build_acme_server(), audit)) as agent:
+async def test_undeclared_argument_names_are_counted_not_logged(audit, open_policy):
+    async with Client(build_gateway(build_acme_server(), audit, policy=open_policy, purpose="testing")) as agent:
         await agent.call_tool("get_order", {"order_id": "1042", "ada.fernwood@example.com": "x"})
 
     assert "ada.fernwood@example.com" not in audit.path.read_text()
@@ -64,8 +61,8 @@ async def test_undeclared_argument_names_are_counted_not_logged(audit):
     assert call["undeclared_argument_count"] == 1
 
 
-async def test_unknown_tool_is_blocked_and_its_name_never_logged(audit):
-    async with Client(build_gateway(build_acme_server(), audit)) as agent:
+async def test_unknown_tool_is_blocked_and_its_name_never_logged(audit, open_policy):
+    async with Client(build_gateway(build_acme_server(), audit, policy=open_policy, purpose="testing")) as agent:
         result = await agent.call_tool("ada.fernwood@example.com", {})
 
     assert result.is_error
@@ -80,8 +77,8 @@ async def test_unknown_tool_is_blocked_and_its_name_never_logged(audit):
 
 # Finding 3: failed calls were logged as plain "allowed".
 
-async def test_failed_tool_call_is_logged_as_tool_error(audit):
-    async with Client(build_gateway(build_acme_server(), audit)) as agent:
+async def test_failed_tool_call_is_logged_as_tool_error(audit, open_policy):
+    async with Client(build_gateway(build_acme_server(), audit, policy=open_policy, purpose="testing")) as agent:
         await agent.call_tool("issue_refund", {"order_id": "1042", "amount": "not a number", "reason": "r"})
         await agent.call_tool("get_order", {"order_id": "1042"})
 
@@ -110,14 +107,14 @@ async def test_demo_does_replace_its_own_previous_log(tmp_path, capsys):
 
 # Finding 5: error text from tools was copied into the log.
 
-async def test_tool_crash_details_never_reach_the_log(audit):
+async def test_tool_crash_details_never_reach_the_log(audit, open_policy):
     crashy = MCPServer("crashy")
 
     @crashy.tool()
     def leaky() -> str:
         raise RuntimeError(SECRET)
 
-    async with Client(build_gateway(crashy, audit)) as agent:
+    async with Client(build_gateway(crashy, audit, policy=policy_allowing("leaky"), purpose="testing")) as agent:
         result = await agent.call_tool("leaky", {})
 
     assert result.is_error
@@ -125,7 +122,7 @@ async def test_tool_crash_details_never_reach_the_log(audit):
     assert tool_calls(audit)[0]["outcome"] == "tool_error"
 
 
-async def test_protocol_error_logs_its_code_not_its_message(audit):
+async def test_protocol_error_logs_its_code_not_its_message(audit, open_policy):
     async def list_tools(ctx, params):
         return types.ListToolsResult(tools=[types.Tool(name="lookup", input_schema={"type": "object", "properties": {}})])
 
@@ -133,7 +130,7 @@ async def test_protocol_error_logs_its_code_not_its_message(audit):
         raise MCPError(-32603, f"lookup failed for ada.fernwood@example.com ({SECRET})")
 
     broken = Server("broken", on_list_tools=list_tools, on_call_tool=call_tool)
-    async with Client(build_gateway(broken, audit)) as agent:
+    async with Client(build_gateway(broken, audit, policy=policy_allowing("lookup"), purpose="testing")) as agent:
         result = await agent.call_tool("lookup", {})
 
     raw_log = audit.path.read_text()
@@ -158,3 +155,24 @@ def test_library_logs_keep_the_line_but_drop_the_traceback():
     formatted = logging.Formatter("%(message)s").format(record)
     assert SECRET not in formatted
     assert "Tool 'leaky' raised an unexpected exception [RuntimeError]" in formatted
+
+
+# Found in the milestone 2 review: a planted symlink redirected the audit log.
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+async def test_audit_log_refuses_to_write_through_a_symlink(tmp_path):
+    victim = tmp_path / "victim.txt"
+    victim.write_text("do not touch\n")
+    os.chmod(victim, 0o644)
+    link = tmp_path / "audit.jsonl"
+    link.symlink_to(victim)
+
+    with pytest.raises(PermissionError, match="symlink"):
+        AuditLog(link)
+    assert victim.read_text() == "do not touch\n"
+    assert stat.S_IMODE(os.stat(victim).st_mode) == 0o644
+
+
+async def test_audit_log_refuses_a_directory(tmp_path):
+    with pytest.raises((PermissionError, IsADirectoryError)):
+        AuditLog(tmp_path)

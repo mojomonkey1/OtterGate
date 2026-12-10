@@ -1,6 +1,6 @@
 [project]
 name = "ottergate"
-version = "0.1.0"
+version = "0.2.0"
 description = "A privacy gateway for AI agents: purpose limitation and data minimization on MCP tool calls."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -8,8 +8,10 @@ license = { text = "MIT" }
 # Exact pins: a new upstream release is never pulled in silently.
 # Bump these on purpose, in their own pull request.
 dependencies = [
+    "anyio==4.15.1",
     "mcp==2.3.0",
     "mcp-types==2.3.0",
+    "pydantic==2.13.5",
     "pyyaml==6.0.3",
 ]
 
