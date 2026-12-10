@@ -28,6 +28,7 @@ File safety
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import json
@@ -62,6 +63,7 @@ _APPEND_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_APPEND | _NOFOLLOW
 """O_NOFOLLOW: if someone plants a symlink where the log should be, opening
 fails instead of writing into (and re-permissioning) whatever it points at."""
 
+fcntl: Any
 try:  # POSIX: lock across processes. Windows falls back to an in-process lock.
     import fcntl
 except ImportError:  # pragma: no cover
@@ -72,22 +74,49 @@ class AuditLogError(Exception):
     """The log can't be safely written or read. OtterGate must stop, not carry on unlogged."""
 
 
-def _open_checked(path: Path, flags: int) -> int:
-    """Open never through a symlink, and only a regular file."""
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+
+
+def open_regular(path: Path, flags: int, *, must_own: bool = False, mode: int = LOG_FILE_MODE) -> int:
+    """Open `path` safely: never through a symlink, only a regular file, never hanging.
+
+    - O_NOFOLLOW: a planted symlink can't redirect us to another file.
+    - O_NONBLOCK: a planted named pipe (FIFO) can't make the open wait forever;
+      the file type is checked right after, and only then is the descriptor
+      switched back to normal (blocking) mode.
+    - must_own: refuse a file owned by another user (they could hold its lock,
+      or have written its contents). Root-owned files are accepted.
+    """
     try:
-        fd = os.open(path, flags | _NOFOLLOW, LOG_FILE_MODE)
+        fd = os.open(path, flags | _NOFOLLOW | _NONBLOCK, mode)
+    except IsADirectoryError:
+        raise PermissionError(f"not a regular file: {path}") from None
     except OSError as err:
         if path.is_symlink():
-            raise PermissionError(f"refusing to use a symlink for the audit log: {path}") from None
-        raise err
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise PermissionError(f"refusing to use a symlink: {path}") from None
+        if err.errno == errno.ENXIO:  # a FIFO with no reader, opened for writing
+            raise PermissionError(f"not a regular file: {path}") from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"not a regular file: {path}")
+        if must_own and sys.platform != "win32" and st.st_uid not in (os.geteuid(), 0):
+            raise PermissionError(f"{path} is owned by another user")
+        if _NONBLOCK and fcntl is not None:
+            fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) & ~_NONBLOCK)
+    except BaseException:
         os.close(fd)
-        raise PermissionError(f"audit log path is not a regular file: {path}")
+        raise
     return fd
 
 
+def _open_checked(path: Path, flags: int, *, must_own: bool = False) -> int:
+    return open_regular(path, flags, must_own=must_own)
+
+
 def _open_log(path: Path) -> int:
-    return _open_checked(path, _APPEND_FLAGS)
+    return _open_checked(path, _APPEND_FLAGS, must_own=True)
 
 
 def canonical(entry: dict[str, Any]) -> bytes:
@@ -238,7 +267,7 @@ class AuditLog:
             if fcntl is None:  # pragma: no cover
                 yield
                 return
-            fd = _open_checked(self._lock_path, os.O_RDWR | os.O_CREAT)
+            fd = _open_checked(self._lock_path, os.O_RDWR | os.O_CREAT, must_own=True)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 yield
@@ -248,7 +277,7 @@ class AuditLog:
 
     def _tail(self) -> tuple[str, int]:
         """(hash of the last entry, its seq + 1), or the genesis values for an empty log."""
-        fd = _open_checked(self.path, os.O_RDONLY)
+        fd = _open_checked(self.path, os.O_RDONLY, must_own=True)
         try:
             last = _last_line(fd)
         finally:
@@ -353,6 +382,10 @@ def verify_lines(lines: Iterator[bytes] | list[bytes], key: bytes | None = None,
             return broken(line_no, "missing or invalid seq/prev")
         if not isinstance(entry.get("ts"), str) or not isinstance(entry.get("event"), str):
             return broken(line_no, "missing ts or event")
+        try:
+            datetime.fromisoformat(entry["ts"])
+        except ValueError:
+            return broken(line_no, "timestamp isn't a valid date")
         if first is None:
             first = entry
             if seq == 0 and prev != GENESIS:
@@ -426,7 +459,7 @@ def prune(log: AuditLog, retention_days: int, now: datetime | None = None) -> in
                 break
             last_removed = entry
             removed += 1
-        if removed == 0:
+        if removed == 0 or last_removed is None:
             return 0
         kept = lines[removed:]
         last = parse_line(lines[-1].rstrip(b"\n"))

@@ -16,8 +16,10 @@ import shlex
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import anyio
+import mcp_types as types
 from mcp import Client, StdioServerParameters, stdio_server
 
 from ottergate.audit import AuditLog, AuditLogError, generate_key, is_ottergate_log, load_key, prune, verify_log
@@ -33,7 +35,7 @@ DEMO_SUBJECT = "C-001"
 # The calls the refund agent makes in the demo for customer C-001, including
 # the ones it shouldn't: purpose drift (purchase history), prompt injection
 # (export), and wandering into another customer's records.
-DEMO_SCRIPT = [
+DEMO_SCRIPT: list[tuple[str, dict[str, Any]]] = [
     ("get_ticket", {"ticket_id": "T-5001"}),
     ("get_customer", {"customer_id": "C-001"}),
     ("get_order", {"order_id": "1042"}),
@@ -88,7 +90,8 @@ def _key(path: Path | None) -> bytes | None:
 
 
 async def serve(log_path: Path, policy_path: Path, purpose: str, subject: str | None = None,
-                key_path: Path | None = None, tools_command: str | None = None) -> None:
+                key_path: Path | None = None, tools_command: str | None = None,
+                unsigned_log: bool = False) -> None:
     """Run OtterGate over stdio, in front of a tool server.
 
     Policy and purpose have no defaults: OtterGate never starts without a
@@ -96,6 +99,11 @@ async def serve(log_path: Path, policy_path: Path, purpose: str, subject: str | 
     serves anything.
     """
     configure_logging()
+    if key_path is None and not unsigned_log:
+        raise SystemExit(
+            "ottergate: serve needs --log-key, so the audit log can't be quietly rebuilt by someone who can\n"
+            "edit it. Create one with `ottergate keygen PATH`, or pass --unsigned-log to accept the risk."
+        )
     policy = load_policy(policy_path)
     check_session(policy, purpose, subject)
     audit = AuditLog(log_path, key=_key(key_path))
@@ -142,7 +150,8 @@ async def demo(log_path: Path, policy_path: Path = DEMO_POLICY, purpose: str = D
                 cites = entry.get("citations", [])
                 print(f"{label:38} BLOCKED  {entry['reason']}" + (f": {cites[0]}" if cites else ""))
                 continue
-            text = result.content[0].text if result.content else ""
+            first = result.content[0] if result.content else None
+            text = first.text if isinstance(first, types.TextContent) else ""
             try:
                 fields = sorted(json.loads(text).keys())
             except (json.JSONDecodeError, AttributeError):
@@ -198,7 +207,9 @@ def main() -> None:
     serve_cmd.add_argument("--purpose", required=True, help="purpose name from the policy")
     serve_cmd.add_argument("--subject", help="the one customer ID this session may touch (required if the purpose is bound)")
     serve_cmd.add_argument("--log", type=Path, default=DEFAULT_LOG, help="audit log path (JSONL)")
-    serve_cmd.add_argument("--log-key", type=Path, help=key_help)
+    serve_cmd.add_argument("--log-key", type=Path, help=key_help + " (required unless --unsigned-log)")
+    serve_cmd.add_argument("--unsigned-log", action="store_true",
+                           help="run without a signing key; someone who can edit the log could rebuild it")
     serve_cmd.add_argument("--tools-command", help="command that starts the MCP tool server to protect "
                                                    "(default: the built-in Acme demo tools)")
 
@@ -225,7 +236,8 @@ def main() -> None:
     args = parser.parse_args()
     try:
         if args.command == "serve":
-            anyio.run(serve, args.log, args.policy, args.purpose, args.subject, args.log_key, args.tools_command)
+            anyio.run(serve, args.log, args.policy, args.purpose, args.subject, args.log_key, args.tools_command,
+                      args.unsigned_log)
         elif args.command == "demo":
             anyio.run(demo, args.log, args.policy, args.purpose, args.subject, args.log_key)
         elif args.command == "verify":
@@ -240,6 +252,10 @@ def main() -> None:
         raise SystemExit(2) from None
     except FileExistsError:
         print(f"ottergate: {args.path} already exists; keygen never overwrites a key", file=sys.stderr)
+        raise SystemExit(2) from None
+    except (PermissionError, ValueError, OSError) as err:
+        # Unsafe or unreadable files (symlinks, pipes, others' files): one clear line, never a traceback.
+        print(f"ottergate: {err}", file=sys.stderr)
         raise SystemExit(2) from None
 
 
