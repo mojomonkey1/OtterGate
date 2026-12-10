@@ -50,11 +50,17 @@ That's the "before" picture. A refund needs 3 of those 14 customer fields. The p
 
 ## The audit log
 
-Every decision is one JSON line. The log records **argument names, never values**, so it proves what happened without becoming a second copy of the personal data. A test enforces that.
+Every decision is one JSON line, in a file only its owner can read. The log proves what happened without becoming a second copy of the personal data:
+
+- **Argument names, never values.** And only names the tool actually declares; anything else the agent sends is counted, not written.
+- **Error codes, never error messages**, since tool errors can echo customer data.
+- **Decision and outcome are separate**, so a failed call is never mistaken for a successful one.
 
 ```json
-{"argument_names": ["customer_id"], "decision": "allowed", "event": "tool_call", "session": "d2908a653455", "tool": "get_customer", "ts": "..."}
+{"argument_names": ["order_id"], "decision": "allowed", "event": "tool_call", "outcome": "ok", "session": "877e6f98c542", "tool": "get_order", "ts": "...", "undeclared_argument_count": 0}
 ```
+
+Each of those rules has a test. See the [milestone 1 security review](docs/security-review.md) for how they were found.
 
 ## Roadmap
 
