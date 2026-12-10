@@ -5,13 +5,16 @@ description = "A privacy gateway for AI agents: purpose limitation and data mini
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
+# Exact pins: a new upstream release is never pulled in silently.
+# Bump these on purpose, in their own pull request.
 dependencies = [
-    "mcp>=2.3",
-    "pyyaml>=6",
+    "mcp==2.3.0",
+    "mcp-types==2.3.0",
+    "pyyaml==6.0.3",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest==9.1.1"]
 
 [project.scripts]
 ottergate = "ottergate.cli:main"
