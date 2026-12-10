@@ -24,6 +24,15 @@ purposes:
       get_order: [order_id, customer_id, items, total, status, payment_last4]
       issue_refund: [refund_id, order_id, amount, status]
     max_records_per_call: 1
+    # One customer per session. The operator names the customer at start
+    # (--subject); every tool must prove the call is about that customer.
+    subject:
+      field: customer_id
+      tools:
+        get_ticket:   {result_must_match: true, verifies: [ticket_id]}
+        get_customer: {argument: customer_id}
+        get_order:    {result_must_match: true, verifies: [order_id]}
+        issue_refund: {requires_verified: order_id}   # changes data: checked before it runs
     obligations:
       - id: gdpr-5-1-b
         cite: "GDPR Art. 5(1)(b), purpose limitation"
@@ -42,6 +51,10 @@ purposes:
     allowed_fields:
       get_order: [order_id, items, status]
     max_records_per_call: 1
+    subject:
+      field: customer_id
+      tools:
+        get_order: {result_must_match: true, verifies: [order_id]}
     obligations:
       - id: gdpr-5-1-b
         cite: "GDPR Art. 5(1)(b), purpose limitation"

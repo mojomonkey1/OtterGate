@@ -56,6 +56,55 @@ class Obligation(BaseModel):
         return Principle(value) if isinstance(value, str) else value
 
 
+FIELD_PATTERN = r"^[a-z][a-z0-9_]{0,63}$"
+
+
+class SubjectCheck(BaseModel):
+    """How one tool proves a call is about the session's customer.
+
+    - `argument`: this argument must equal the customer's ID before the call is forwarded.
+    - `requires_verified`: this argument must be an ID already seen in a verified
+      result this session (for example, an order_id from this customer's order).
+      Use this for tools that change things, so a wrong ID never reaches them.
+    - `result_must_match`: the result's subject field must equal the customer's ID,
+      or the result is withheld. Only safe for read-only tools, because the tool
+      has already run by the time the result is checked.
+    - `verifies`: IDs in a matching result that become usable with `requires_verified`.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    argument: str | None = Field(default=None, pattern=FIELD_PATTERN)
+    requires_verified: str | None = Field(default=None, pattern=FIELD_PATTERN)
+    result_must_match: bool = False
+    verifies: tuple[str, ...] = ()
+
+    @field_validator("verifies", mode="before")
+    @classmethod
+    def _verifies_to_tuple(cls, value):
+        return tuple(value) if isinstance(value, list) else value
+
+    @model_validator(mode="after")
+    def _has_a_check(self) -> "SubjectCheck":
+        if not (self.argument or self.requires_verified or self.result_must_match):
+            raise ValueError("a subject check needs argument, requires_verified or result_must_match")
+        if self.verifies and not self.result_must_match:
+            raise ValueError("verifies only works with result_must_match")
+        bad = [f for f in self.verifies if not re.fullmatch(FIELD_PATTERN, f)]
+        if bad:
+            raise ValueError(f"verifies must list field names: {bad}")
+        return self
+
+
+class SubjectBinding(BaseModel):
+    """Locks a session to one data subject (for example, one customer)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    field: str = Field(pattern=FIELD_PATTERN)
+    tools: dict[str, SubjectCheck] = Field(min_length=1)
+
+
 class Purpose(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
@@ -64,6 +113,7 @@ class Purpose(BaseModel):
     allowed_tools: tuple[str, ...] = Field(min_length=1)
     allowed_fields: dict[str, tuple[str, ...]] = Field(default_factory=dict)
     max_records_per_call: int | None = Field(default=None, ge=1)
+    subject: SubjectBinding | None = None
     obligations: tuple[Obligation, ...] = Field(min_length=1)
 
     @field_validator("allowed_tools", mode="before")
@@ -92,6 +142,18 @@ class Purpose(BaseModel):
             raise ValueError(f"allowed_fields names tools not in allowed_tools: {sorted(stray)}")
         if not any(o.principle is Principle.PURPOSE_LIMITATION for o in self.obligations):
             raise ValueError("every purpose needs at least one purpose_limitation obligation")
+        if self.subject is not None:
+            # Fail closed: every allowed tool must say how it proves whose data it touches.
+            unchecked = set(self.allowed_tools) - set(self.subject.tools)
+            if unchecked:
+                raise ValueError(f"subject.tools has no check for allowed tools: {sorted(unchecked)}")
+            stray = set(self.subject.tools) - set(self.allowed_tools)
+            if stray:
+                raise ValueError(f"subject.tools names tools not in allowed_tools: {sorted(stray)}")
+            verifiable = {f for check in self.subject.tools.values() for f in check.verifies}
+            needed = {c.requires_verified for c in self.subject.tools.values() if c.requires_verified}
+            if needed - verifiable:
+                raise ValueError(f"requires_verified IDs that no tool verifies: {sorted(needed - verifiable)}")
         return self
 
     def citations(self, principle: Principle) -> list[Obligation]:
