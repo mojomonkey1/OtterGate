@@ -160,12 +160,15 @@ purposes:
     description: test
     legal_basis: test
     allowed_tools: [get_order]
+    allowed_fields:
+      get_order: [customer_id, name]
     subject:
       field: customer_id
       tools:
         get_order: {result_must_match: true}
     obligations:
       - {id: t, cite: t, principle: purpose_limitation}
+      - {id: d, cite: d, principle: data_minimization}
 """)
     gateway = build_gateway(tricky, audit, policy=policy, purpose="lookup", subject=ADA)
     async with Client(gateway) as agent:

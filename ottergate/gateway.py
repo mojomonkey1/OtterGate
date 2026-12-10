@@ -27,6 +27,7 @@ from __future__ import annotations
 import contextlib
 import getpass
 import json
+import re
 import uuid
 from typing import Any
 
@@ -38,13 +39,23 @@ from mcp.shared.exceptions import MCPError
 
 from ottergate._version import __version__
 from ottergate.audit import AuditLog
-from ottergate.policy import Policy, PolicyError, Principle, Purpose
+from ottergate.minimize import Masked, TooDeep, mask_value, minimize_record, strip_invisible
+from ottergate.policy import FIELD_PATH_PATTERN, Policy, PolicyError, Principle, Purpose
 
 Downstream = Server[Any] | MCPServer | StdioServerParameters | str
 """Anything mcp.Client can connect to: an in-process server, a command to launch, or a URL."""
 
 GENERIC_DENIAL = "This tool call is not available. Contact IT if you need help."
 GENERIC_FAILURE = "Tool call failed."
+
+MAX_RESULT_BYTES = 1_000_000
+"""Results bigger than this are withheld, not scanned: a size bomb can't slow the gateway down."""
+
+MAX_DESCRIPTION_CHARS = 1024
+MAX_ARGUMENT_BYTES = 64_000
+"""Arguments bigger than this are blocked before they reach the tool."""
+MAX_SCHEMA_BYTES = 64_000
+LOGGABLE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
 
 
 def _declared_tools(listing: types.ListToolsResult) -> dict[str, frozenset[str]]:
@@ -64,7 +75,7 @@ def _citations(purpose: Purpose, principle: Principle) -> dict[str, list[str]]:
     return {"obligations": [o.id for o in obligations], "citations": [o.cite for o in obligations]}
 
 
-class _DuplicateKey(ValueError):
+class _DuplicateKey(ValueError):  # a ValueError, so _parse_object's catch covers it
     pass
 
 
@@ -77,10 +88,14 @@ def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return seen
 
 
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {name}")  # NaN / Infinity aren't valid JSON
+
+
 def _parse_object(text: str) -> dict[str, Any] | None:
     try:
-        value = json.loads(text, object_pairs_hook=_no_duplicate_keys)
-    except (json.JSONDecodeError, _DuplicateKey, RecursionError):
+        value = json.loads(text, object_pairs_hook=_no_duplicate_keys, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):  # includes bad JSON, duplicate keys, huge integers
         return None
     return value if isinstance(value, dict) else None
 
@@ -125,6 +140,74 @@ def _field_values(value: Any, field: str, depth: int = 0) -> list[Any]:
 
 
 _TOO_DEEP = object()
+
+
+class Withhold(Exception):
+    """A result the agent must not see. `reason` goes to the audit log."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _result_size(result: types.CallToolResult) -> int:
+    size = 0
+    for block in result.content:
+        size += len(block.text.encode("utf-8")) if isinstance(block, types.TextContent) else len(block.model_dump_json())
+    if result.structured_content is not None:
+        size += len(json.dumps(result.structured_content, default=str).encode("utf-8"))
+    return size
+
+
+def _clean_text(text: str | None, limit: int) -> str | None:
+    """Tool descriptions come from the tool server: drop control characters and cap the length."""
+    if text is None:
+        return None
+    cleaned = strip_invisible(text)
+    return cleaned[:limit]
+
+
+def _clean_schema(value: Any, depth: int = 0) -> Any:
+    """Copy an input schema without `$`-keywords (`$ref`, `$schema`, `$id` can
+    point a client at remote URLs) and with clean, capped strings."""
+    if depth > 32:
+        raise ValueError("schema too deep")
+    if isinstance(value, dict):
+        return {k: _clean_schema(v, depth + 1) for k, v in value.items()
+                if isinstance(k, str) and not k.startswith("$")}
+    if isinstance(value, list):
+        return [_clean_schema(v, depth + 1) for v in value]
+    if isinstance(value, str):
+        return _clean_text(value, MAX_DESCRIPTION_CHARS)
+    return value
+
+
+def _clean_tool(tool: types.Tool) -> types.Tool | None:
+    """Rebuild a tool listing with only what the agent needs to call it.
+
+    Dropped on purpose: annotations (a tool server could mark a destructive tool
+    "read-only" so a client skips asking the user), icons (URLs a client might
+    fetch), output schemas (results are reshaped, so they no longer apply),
+    and `_meta`. The input schema is copied without remote references.
+    Returns None (the tool is hidden) if its schema is too big or too deep.
+    """
+    try:
+        schema = _clean_schema(tool.input_schema or {"type": "object"})
+    except ValueError:
+        return None
+    if len(json.dumps(schema, default=str)) > MAX_SCHEMA_BYTES:
+        return None
+    return types.Tool(
+        name=tool.name,
+        title=_clean_text(tool.title, 200),
+        description=_clean_text(tool.description, MAX_DESCRIPTION_CHARS),
+        input_schema=schema,
+    )
+
+
+def _safe_field_names(names: list[str]) -> list[str]:
+    """Field names removed from a result came from the tool server; log only ordinary ones."""
+    return [n for n in names if re.fullmatch(FIELD_PATH_PATTERN, n)]
 
 
 def _default_operator() -> str:
@@ -193,8 +276,9 @@ def build_gateway(
         tools: Client = ctx.lifespan_context["tools"]
         listing = await tools.list_tools(cursor=params.cursor if params else None)
         ctx.lifespan_context["declared"].update(_declared_tools(listing))
-        visible = [tool for tool in listing.tools if tool.name in allowed_tools]
-        return listing.model_copy(update={"tools": visible})
+        cleaned = (_clean_tool(tool) for tool in listing.tools if tool.name in allowed_tools)
+        visible = [tool for tool in cleaned if tool is not None]
+        return types.ListToolsResult(tools=visible, next_cursor=listing.next_cursor)
 
     def check(name: str, declared: dict[str, frozenset[str]]) -> dict[str, Any] | None:
         """Return a log entry for a blocked call, or None if the call may go through."""
@@ -218,30 +302,72 @@ def build_gateway(
                 return dict(reason="unverified_record")
         return None
 
-    def check_subject_after(name: str, result: types.CallToolResult, verified: dict[str, set[str]]) -> bool:
+    def check_subject_after(name: str, result: types.CallToolResult, verified: dict[str, set[str]]) -> str | None:
         """After the call: every record in the result must belong to this session's subject.
 
         - If the result mentions the subject field anywhere, every mention must be the subject.
         - For `result_must_match` tools, the result must also be unambiguous JSON
           whose top-level subject field is the subject.
         Records the result's IDs as verified only when all of that holds.
+        Returns None if the result may pass, or the reason it may not.
         """
         if binding is None:
-            return True
+            return None
         rule = binding.tools[name]
         record = _result_object(result)
         if record is None:
-            return not rule.result_must_match
+            return "unreadable_result" if rule.result_must_match else None
         if any(value != subject for value in _field_values(record, binding.field)):
-            return False
+            return "other_subject"
         if rule.result_must_match:
             if record.get(binding.field) != subject:
-                return False
+                return "other_subject"
             for field in rule.verifies:
                 value = record.get(field)
                 if isinstance(value, str):
                     verified.setdefault(field, set()).add(value)
-        return True
+        return None
+
+    def shape_result(name: str, result: types.CallToolResult) -> tuple[types.CallToolResult, dict[str, Any]]:
+        """Build the result the agent sees: only allowed fields, personal data masked.
+
+        Always returns a new result built from scratch, so nothing the tool server
+        added (extra content blocks, images, links, `_meta`) rides along. Raises
+        Withhold if the result can't be made safe.
+        """
+        if _result_size(result) > MAX_RESULT_BYTES:
+            raise Withhold("result_too_large")
+        found = Masked()
+
+        if result.is_error or name in active.text_tools:
+            if any(not isinstance(b, types.TextContent) for b in result.content):
+                raise Withhold("unreadable_result")
+            texts = [mask_value(b.text, found) for b in result.content]
+            structured = None
+            if result.structured_content is not None:
+                if result.is_error:
+                    structured = None  # error details never need structure
+                else:
+                    structured = mask_value(result.structured_content, found)
+            shaped = types.CallToolResult(content=[types.TextContent(type="text", text=t) for t in texts],
+                                          structured_content=structured, is_error=result.is_error)
+            return shaped, {"masked": found.counts, "removed": []}
+
+        record = _result_object(result)
+        if record is None:
+            raise Withhold("unreadable_result")
+        marker = active.record_marker
+        if active.max_records_per_call is not None and marker is not None:
+            records = _field_values(record, marker)
+            if _TOO_DEEP in records or len(records) > active.max_records_per_call:
+                raise Withhold("over_record_limit")
+        minimized = minimize_record(record, active.allowed_fields[name])
+        text = json.dumps(minimized.record, indent=2, ensure_ascii=False)
+        shaped = types.CallToolResult(
+            content=[types.TextContent(type="text", text=text)],
+            structured_content=minimized.record if result.structured_content is not None else None,
+        )
+        return shaped, {"masked": minimized.masked.counts, "removed": minimized.removed}
 
     async def on_call_tool(ctx, params: types.CallToolRequestParams) -> types.CallToolResult:
         tools: Client = ctx.lifespan_context["tools"]
@@ -251,6 +377,8 @@ def build_gateway(
 
         try:
             blocked = check(params.name, declared)
+            if blocked is None and len(json.dumps(provided, default=str)) > MAX_ARGUMENT_BYTES:
+                blocked = dict(tool=params.name, reason="arguments_too_large")
         except Exception as err:  # noqa: BLE001 - fail closed on any policy-check bug
             blocked = dict(tool=None, reason="policy_error", error_type=type(err).__name__)
         if blocked is not None:
@@ -261,7 +389,10 @@ def build_gateway(
         accepted = declared[params.name]
         forwarded = {k: v for k, v in provided.items() if k in accepted}
         verified: dict[str, set[str]] = ctx.lifespan_context["verified"]
-        names = dict(argument_names=sorted(forwarded), undeclared_argument_count=len(provided) - len(forwarded))
+        names = dict(
+            argument_names=sorted(n for n in forwarded if LOGGABLE_NAME.fullmatch(n)),
+            undeclared_argument_count=len(provided) - len(forwarded),
+        )
         cited = {}
 
         try:
@@ -292,17 +423,42 @@ def build_gateway(
             return _text_result(GENERIC_FAILURE)
 
         try:
-            belongs = check_subject_after(params.name, result, verified)
+            refused = check_subject_after(params.name, result, verified)
         except Exception:  # noqa: BLE001 - fail closed
-            belongs = False
-        if not belongs:
+            refused = "policy_error"
+        if refused is not None:
             # The read already happened, but the agent never sees it.
-            audit.record(**base, tool=params.name, **names, decision="blocked", reason="other_subject",
-                         outcome="withheld", **_citations(active, Principle.PURPOSE_LIMITATION))
+            cites = _citations(active, Principle.PURPOSE_LIMITATION) if refused == "other_subject" else {}
+            audit.record(**base, tool=params.name, **names, decision="blocked", reason=refused,
+                         outcome="withheld", **cites)
             return _text_result(GENERIC_DENIAL)
 
-        audit.record(**logged, outcome="tool_error" if result.is_error else "ok")
-        return result
+        try:
+            shaped, info = shape_result(params.name, result)
+        except Withhold as held:
+            cites = _citations(active, Principle.DATA_MINIMIZATION) if held.reason == "over_record_limit" else {}
+            audit.record(**base, tool=params.name, **names, decision="blocked", reason=held.reason,
+                         outcome="withheld", **cites)
+            return _text_result(GENERIC_DENIAL)
+        except (TooDeep, RecursionError):
+            audit.record(**base, tool=params.name, **names, decision="blocked", reason="unreadable_result",
+                         outcome="withheld")
+            return _text_result(GENERIC_DENIAL)
+        except Exception as err:  # noqa: BLE001 - fail closed on any shaping bug
+            audit.record(**base, tool=params.name, **names, decision="blocked", reason="policy_error",
+                         outcome="withheld", error_type=type(err).__name__)
+            return _text_result(GENERIC_DENIAL)
+
+        minimization: dict[str, Any] = {}
+        if info["removed"] or info["masked"]:
+            minimization = dict(
+                removed_fields=_safe_field_names(info["removed"]),
+                removed_field_count=len(info["removed"]),
+                masked=info["masked"],
+                **_citations(active, Principle.DATA_MINIMIZATION),
+            )
+        audit.record(**logged, outcome="tool_error" if result.is_error else "ok", **minimization)
+        return shaped
 
     return Server(
         "ottergate",

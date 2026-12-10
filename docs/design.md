@@ -74,7 +74,7 @@ purposes:
     allowed_tools: [get_ticket, get_customer, get_order, issue_refund]
     allowed_fields:
       get_customer: [customer_id, name, email]
-      get_order: [order_id, items, total, payment_last4]
+      get_order: [order_id, customer_id, items.sku, items.qty, items.price, total, status, payment_last4]
     max_records_per_call: 1
     subject:                         # one customer per session
       field: customer_id
@@ -95,7 +95,7 @@ purposes:
         principle: data_minimization
 ```
 
-Each obligation names the principle it enforces, so a blocked tool cites purpose-limitation clauses and a trimmed field cites data-minimization clauses.
+Nested fields are listed with dots (`items.sku`); anything not listed is dropped at every depth. Each obligation names the principle it enforces, so a blocked tool cites purpose-limitation clauses and a trimmed field cites data-minimization clauses.
 
 Three design choices matter here:
 

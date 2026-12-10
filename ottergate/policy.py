@@ -57,6 +57,8 @@ class Obligation(BaseModel):
 
 
 FIELD_PATTERN = r"^[a-z][a-z0-9_]{0,63}$"
+FIELD_PATH_PATTERN = r"^[a-z][a-z0-9_]{0,63}(?:\.[a-z][a-z0-9_]{0,63}){0,4}$"
+"""A field, or a nested field written with dots, e.g. `items.sku`."""
 
 
 class SubjectCheck(BaseModel):
@@ -112,7 +114,13 @@ class Purpose(BaseModel):
     legal_basis: str = Field(min_length=1, max_length=100)
     allowed_tools: tuple[str, ...] = Field(min_length=1)
     allowed_fields: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    """Per tool, the top-level result fields the agent may see. Default deny."""
+    text_tools: tuple[str, ...] = ()
+    """Tools whose results are plain text, not records. Passed only after masking."""
     max_records_per_call: int | None = Field(default=None, ge=1)
+    record_field: str | None = Field(default=None, pattern=FIELD_PATTERN)
+    """The field that marks a record, for counting against max_records_per_call.
+    Defaults to the subject field when the purpose is locked to one customer."""
     subject: SubjectBinding | None = None
     obligations: tuple[Obligation, ...] = Field(min_length=1)
 
@@ -128,6 +136,11 @@ class Purpose(BaseModel):
             return {k: tuple(v) if isinstance(v, list) else v for k, v in value.items()}
         return value
 
+    @field_validator("text_tools", mode="before")
+    @classmethod
+    def _text_tools_to_tuple(cls, value):
+        return tuple(value) if isinstance(value, list) else value
+
     @field_validator("obligations", mode="before")
     @classmethod
     def _obligations_to_tuple(cls, value):
@@ -137,9 +150,26 @@ class Purpose(BaseModel):
     def _consistent(self) -> "Purpose":
         if len(set(self.allowed_tools)) != len(self.allowed_tools):
             raise ValueError("allowed_tools lists a tool more than once")
-        stray = set(self.allowed_fields) - set(self.allowed_tools)
+        stray = (set(self.allowed_fields) | set(self.text_tools)) - set(self.allowed_tools)
         if stray:
-            raise ValueError(f"allowed_fields names tools not in allowed_tools: {sorted(stray)}")
+            raise ValueError(f"allowed_fields or text_tools name tools not in allowed_tools: {sorted(stray)}")
+        # Default deny for data: every allowed tool must say what the agent may see.
+        both = set(self.allowed_fields) & set(self.text_tools)
+        if both:
+            raise ValueError(f"tools can't be in both allowed_fields and text_tools: {sorted(both)}")
+        unlisted = set(self.allowed_tools) - set(self.allowed_fields) - set(self.text_tools)
+        if unlisted:
+            raise ValueError(f"allowed_fields has no entry for allowed tools: {sorted(unlisted)}")
+        for tool, fields in self.allowed_fields.items():
+            if len(set(fields)) != len(fields):
+                raise ValueError(f"allowed_fields for {tool} lists a field more than once")
+            bad = [f for f in fields if not re.fullmatch(FIELD_PATH_PATTERN, f)]
+            if bad:
+                raise ValueError(f"allowed_fields for {tool} has invalid field names: {bad}")
+        if not any(o.principle is Principle.DATA_MINIMIZATION for o in self.obligations):
+            raise ValueError("every purpose needs at least one data_minimization obligation")
+        if self.max_records_per_call is not None and self.record_field is None and self.subject is None:
+            raise ValueError("max_records_per_call needs record_field (or a subject) to know what a record is")
         if not any(o.principle is Principle.PURPOSE_LIMITATION for o in self.obligations):
             raise ValueError("every purpose needs at least one purpose_limitation obligation")
         if self.subject is not None:
@@ -155,6 +185,11 @@ class Purpose(BaseModel):
             if needed - verifiable:
                 raise ValueError(f"requires_verified IDs that no tool verifies: {sorted(needed - verifiable)}")
         return self
+
+    @property
+    def record_marker(self) -> str | None:
+        """The field that marks one record, for the record limit."""
+        return self.record_field or (self.subject.field if self.subject else None)
 
     def citations(self, principle: Principle) -> list[Obligation]:
         return [o for o in self.obligations if o.principle is principle]
