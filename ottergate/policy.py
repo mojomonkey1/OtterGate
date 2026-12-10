@@ -1,0 +1,204 @@
+"""The policy file: approved purposes, the tools each may use, and why.
+
+The policy is OtterGate's trusted layer, so loading it is strict on purpose.
+Anything unexpected is an error, and an error means OtterGate doesn't start.
+That's what "fail closed" means here: no valid policy, no tool calls.
+
+Strictness rules, each closing a real way a policy can silently go wrong:
+- `yaml.safe_load`-style parsing only: no Python objects built from YAML.
+- No anchors or aliases. They enable "billion laughs" memory bombs, and they
+  make a reviewer read one thing while the parser sees another.
+- No duplicate keys. Plain YAML keeps the last one silently, so a second
+  `refund_request:` block could quietly replace the approved one.
+- No unknown fields. A typo like `alowed_tools` must fail, not be ignored.
+- Size limit, and the file must not be writable by other users.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import stat
+import sys
+from enum import Enum
+from pathlib import Path
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+MAX_POLICY_BYTES = 256 * 1024
+NAME_PATTERN = r"^[a-z][a-z0-9_]{0,63}$"
+
+
+class PolicyError(Exception):
+    """The policy file is missing, unsafe, or invalid. OtterGate must not start."""
+
+
+class Principle(str, Enum):
+    """Which privacy principle an obligation enforces. Decides which citations a decision carries."""
+
+    PURPOSE_LIMITATION = "purpose_limitation"
+    DATA_MINIMIZATION = "data_minimization"
+
+
+class Obligation(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    id: str = Field(pattern=r"^[a-z0-9][a-z0-9_.-]{0,63}$")
+    cite: str = Field(min_length=1, max_length=200)
+    principle: Principle
+
+    @field_validator("principle", mode="before")
+    @classmethod
+    def _principle_from_text(cls, value):
+        # strict mode won't turn the YAML string into the enum on its own.
+        return Principle(value) if isinstance(value, str) else value
+
+
+class Purpose(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    description: str = Field(min_length=1, max_length=500)
+    legal_basis: str = Field(min_length=1, max_length=100)
+    allowed_tools: tuple[str, ...] = Field(min_length=1)
+    allowed_fields: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    max_records_per_call: int | None = Field(default=None, ge=1)
+    obligations: tuple[Obligation, ...] = Field(min_length=1)
+
+    @field_validator("allowed_tools", mode="before")
+    @classmethod
+    def _list_to_tuple(cls, value):
+        return tuple(value) if isinstance(value, list) else value
+
+    @field_validator("allowed_fields", mode="before")
+    @classmethod
+    def _field_lists_to_tuples(cls, value):
+        if isinstance(value, dict):
+            return {k: tuple(v) if isinstance(v, list) else v for k, v in value.items()}
+        return value
+
+    @field_validator("obligations", mode="before")
+    @classmethod
+    def _obligations_to_tuple(cls, value):
+        return tuple(value) if isinstance(value, list) else value
+
+    @model_validator(mode="after")
+    def _consistent(self) -> "Purpose":
+        if len(set(self.allowed_tools)) != len(self.allowed_tools):
+            raise ValueError("allowed_tools lists a tool more than once")
+        stray = set(self.allowed_fields) - set(self.allowed_tools)
+        if stray:
+            raise ValueError(f"allowed_fields names tools not in allowed_tools: {sorted(stray)}")
+        if not any(o.principle is Principle.PURPOSE_LIMITATION for o in self.obligations):
+            raise ValueError("every purpose needs at least one purpose_limitation obligation")
+        return self
+
+    def citations(self, principle: Principle) -> list[Obligation]:
+        return [o for o in self.obligations if o.principle is principle]
+
+
+class Policy(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    version: int = Field(ge=1, le=1)
+    purposes: dict[str, Purpose] = Field(min_length=1)
+    sha256: str = Field(default="", exclude=True)
+    """Hash of the exact bytes loaded, so the log can prove which policy was in force."""
+
+    @field_validator("purposes")
+    @classmethod
+    def _purpose_names(cls, value: dict[str, Purpose]):
+        bad = [name for name in value if not re.fullmatch(NAME_PATTERN, name)]
+        if bad:
+            raise ValueError(f"purpose names must be lowercase snake_case: {bad}")
+        return value
+
+    def purpose(self, name: str) -> Purpose:
+        try:
+            return self.purposes[name]
+        except KeyError:
+            raise PolicyError(f"purpose {name!r} is not in the policy") from None
+
+
+class _StrictLoader(yaml.SafeLoader):
+    """SafeLoader that refuses aliases and duplicate keys."""
+
+    def compose_node(self, parent, index):
+        if self.check_event(yaml.AliasEvent):
+            raise yaml.constructor.ConstructorError(None, None, "anchors and aliases are not allowed", self.peek_event().start_mark)
+        event = self.peek_event()
+        if getattr(event, "anchor", None):
+            raise yaml.constructor.ConstructorError(None, None, "anchors and aliases are not allowed", event.start_mark)
+        return super().compose_node(parent, index)
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if key in seen:
+                raise yaml.constructor.ConstructorError(None, None, f"duplicate key {key!r}", key_node.start_mark)
+            seen.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
+_StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _StrictLoader.construct_mapping)
+
+
+def _writable_by_others(mode: int) -> bool:
+    return bool(mode & (stat.S_IWGRP | stat.S_IWOTH))
+
+
+def _check_file_access(st: os.stat_result, path: Path) -> None:
+    if not stat.S_ISREG(st.st_mode):
+        raise PolicyError(f"{path} is not a regular file")
+    if st.st_size > MAX_POLICY_BYTES:
+        raise PolicyError(f"{path} is larger than {MAX_POLICY_BYTES} bytes")
+    if sys.platform == "win32":
+        return
+    if _writable_by_others(st.st_mode):
+        raise PolicyError(f"{path} is writable by other users; run: chmod go-w {path}")
+    if st.st_uid not in (os.geteuid(), 0):
+        raise PolicyError(f"{path} is owned by another user; the policy must be owned by you or root")
+    # Whoever can write to the folder can swap the file, so check the folders too:
+    # the one named and, if it's a symlink, the one the file really lives in.
+    # A sticky folder (like /tmp) is fine: others can't replace a file they don't own.
+    for folder in {path.parent, Path(os.path.realpath(path)).parent}:
+        mode = os.stat(folder).st_mode
+        if _writable_by_others(mode) and not mode & stat.S_ISVTX:
+            raise PolicyError(f"{path} is in a folder other users can write to ({folder}); run: chmod go-w {folder}")
+
+
+def parse_policy(data: bytes, source: str = "<policy>") -> Policy:
+    """Parse and validate policy bytes. Raises PolicyError on anything unexpected."""
+    if len(data) > MAX_POLICY_BYTES:
+        raise PolicyError(f"{source} is larger than {MAX_POLICY_BYTES} bytes")
+    try:
+        raw = yaml.load(data.decode("utf-8"), Loader=_StrictLoader)  # noqa: S506 - strict SafeLoader subclass
+    except (UnicodeDecodeError, yaml.YAMLError) as err:
+        raise PolicyError(f"{source} is not valid YAML: {err}") from None
+    if not isinstance(raw, dict):
+        raise PolicyError(f"{source} must be a mapping with 'version' and 'purposes'")
+    try:
+        policy = Policy.model_validate(raw)
+    except ValidationError as err:
+        problems = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in err.errors())
+        raise PolicyError(f"{source} is invalid: {problems}") from None
+    return policy.model_copy(update={"sha256": hashlib.sha256(data).hexdigest()})
+
+
+def load_policy(path: str | os.PathLike) -> Policy:
+    """Load the policy file. Access is checked on the open file itself, so the
+    file can't be swapped between the check and the read."""
+    path = Path(path)
+    try:
+        with open(path, "rb") as f:
+            _check_file_access(os.fstat(f.fileno()), path)
+            data = f.read(MAX_POLICY_BYTES + 1)
+    except FileNotFoundError:
+        raise PolicyError(f"policy file not found: {path}") from None
+    except IsADirectoryError:
+        raise PolicyError(f"{path} is not a regular file") from None
+    except OSError as err:
+        raise PolicyError(f"cannot read policy file {path}: {err.strerror}") from None
+    return parse_policy(data, str(path))

@@ -10,34 +10,29 @@ pytestmark = pytest.mark.anyio
 
 
 @pytest.fixture
-def anyio_backend():
-    return "asyncio"
-
-
-@pytest.fixture
 def audit(tmp_path):
     return AuditLog(tmp_path / "audit.jsonl")
 
 
-async def test_agent_sees_the_same_tools_as_the_server(audit):
+async def test_agent_sees_the_same_tools_as_the_server(audit, open_policy):
     async with Client(build_acme_server()) as direct:
         expected = sorted(t.name for t in (await direct.list_tools()).tools)
-    async with Client(build_gateway(build_acme_server(), audit)) as agent:
+    async with Client(build_gateway(build_acme_server(), audit, policy=open_policy, purpose="testing")) as agent:
         through_gateway = sorted(t.name for t in (await agent.list_tools()).tools)
     assert through_gateway == expected
 
 
-async def test_tool_results_pass_through_unchanged(audit):
+async def test_tool_results_pass_through_unchanged(audit, open_policy):
     async with Client(build_acme_server()) as direct:
         expected = await direct.call_tool("get_order", {"order_id": "1042"})
-    async with Client(build_gateway(build_acme_server(), audit)) as agent:
+    async with Client(build_gateway(build_acme_server(), audit, policy=open_policy, purpose="testing")) as agent:
         actual = await agent.call_tool("get_order", {"order_id": "1042"})
     assert actual.content == expected.content
     assert not actual.is_error
 
 
-async def test_every_call_is_logged_with_its_session(audit):
-    async with Client(build_gateway(build_acme_server(), audit, session_id="s-test")) as agent:
+async def test_every_call_is_logged_with_its_session(audit, open_policy):
+    async with Client(build_gateway(build_acme_server(), audit, policy=open_policy, purpose="testing", session_id="s-test")) as agent:
         await agent.call_tool("get_customer", {"customer_id": "C-001"})
         await agent.call_tool("get_order", {"order_id": "1042"})
 
@@ -47,8 +42,8 @@ async def test_every_call_is_logged_with_its_session(audit):
     assert [e["tool"] for e in audit.entries() if e["event"] == "tool_call"] == ["get_customer", "get_order"]
 
 
-async def test_audit_log_never_stores_personal_data(audit):
-    async with Client(build_gateway(build_acme_server(), audit)) as agent:
+async def test_audit_log_never_stores_personal_data(audit, open_policy):
+    async with Client(build_gateway(build_acme_server(), audit, policy=open_policy, purpose="testing")) as agent:
         await agent.call_tool("get_customer", {"customer_id": "C-001"})
         await agent.call_tool("issue_refund", {"order_id": "1042", "amount": 10.0, "reason": "Ada's lid cracked"})
 
