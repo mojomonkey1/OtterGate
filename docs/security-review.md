@@ -31,7 +31,7 @@ Each protection was deliberately broken, one at a time. Three removals weren't c
 
 ## Decision: the session's customer ID is logged
 
-The log's rule is "names, never values", and a customer ID is personal data (pseudonymous). It's logged once, at session start, on purpose: it comes from the operator, not the agent, and without it nobody could answer "what did agents do with this customer's data?", which is exactly what a data subject access request asks. Other customers' IDs are never logged, even when an agent tries them.
+The log's rule is "names, never values", and a customer ID is personal data (pseudonymous). It's logged once, at session start, on purpose: it comes from the operator, not the agent, and without it nobody could answer "what did agents do with this customer's data?", which is exactly what a data subject access request asks. Other customers' IDs are never logged, even when an agent tries them. Logging it is acceptable because access to the logs themselves is restricted: the log file is readable only by the account that runs OtterGate, and milestone 4 makes it tamper-evident.
 
 ## Known gaps, carried forward
 
