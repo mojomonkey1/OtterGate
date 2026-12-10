@@ -11,7 +11,12 @@
 #   every depth. Emails, phone numbers, card numbers and SSNs inside allowed
 #   fields are masked.
 # - max_records_per_call: results with more records than this are withheld.
-# - subject: the one customer a session may touch.
+# - subject: the one customer a session may touch. A purpose without one
+#   must give an unscoped_reason, so reading any customer is always a
+#   reviewed decision.
+# - limits: calls per session, minutes per session, and calls per tool.
+#   Defaults (200 calls, 60 minutes) apply even if a purpose sets none.
+# - allowed_operators (optional): the OS accounts that may start a session.
 # Citations are short labels and need privacy counsel review before anyone
 # relies on them.
 
@@ -42,6 +47,12 @@ purposes:
         get_customer: {argument: customer_id}
         get_order:    {result_must_match: true, verifies: [order_id]}
         issue_refund: {requires_verified: order_id}   # changes data: checked before it runs
+    # Session guardrails: one refund per session, and the session ends after
+    # 30 minutes or 25 calls, whichever comes first.
+    limits:
+      max_calls_per_session: 25
+      max_session_minutes: 30
+      max_calls_per_tool: {issue_refund: 1}
     obligations:
       - id: gdpr-5-1-b
         cite: "GDPR Art. 5(1)(b), purpose limitation"
@@ -64,6 +75,9 @@ purposes:
       field: customer_id
       tools:
         get_order: {result_must_match: true, verifies: [order_id]}
+    limits:
+      max_calls_per_session: 10
+      max_session_minutes: 15
     obligations:
       - id: gdpr-5-1-b
         cite: "GDPR Art. 5(1)(b), purpose limitation"

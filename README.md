@@ -66,6 +66,10 @@ refund_request:
     get_customer: [customer_id, name, email]
     get_order: [order_id, customer_id, items.sku, items.qty, items.price, total, status, payment_last4]
   max_records_per_call: 1
+  limits:
+    max_calls_per_session: 25
+    max_session_minutes: 30
+    max_calls_per_tool: {issue_refund: 1}
   subject:
     field: customer_id
     tools:
@@ -87,6 +91,10 @@ refund_request:
 - **The operator picks the purpose and the customer** when starting OtterGate. The agent has no way to see or change either.
 - **Fail closed.** A missing, invalid or unsafe policy stops OtterGate from starting. That includes typos, duplicate keys, YAML tricks, and a file or folder other users could edit.
 - **Every session logs the policy's SHA-256**, so an auditor can prove exactly which policy was in force.
+- **Session limits, always on.** Each purpose caps calls per session, minutes per session, and calls per tool (one refund per session, for example). Defaults of 200 calls and 60 minutes apply even if a purpose sets none, and blocked attempts count too, so a runaway or hijacked agent stops.
+- **No accidental "any customer" purposes.** A purpose without a customer lock must give an `unscoped_reason`, so reading every customer's records is always a reviewed decision, never a forgotten block. Such sessions are flagged in the log.
+- **Who may start a session (optional).** `allowed_operators` limits a purpose to named OS accounts.
+- **Arguments are checked against the tool's own schema** (required fields, types, allowed values) before anything is forwarded, so the wrong kind of value never reaches a tool.
 
 ### One customer per session
 
@@ -180,8 +188,8 @@ By default it sits in front of the built-in Acme demo tools. To protect a real M
 ## Supply chain
 
 - **Exact pins** for every dependency in `pyproject.toml`, and a test that fails if anything the code imports isn't pinned or doesn't match what's installed.
-- **CI** ([`.github/workflows/tests.yml`](.github/workflows/tests.yml)) runs every test on each push and pull request, with a read-only token, actions pinned to commit SHAs, and no credentials left on disk.
-- **Hash-locked installs** need network access to PyPI, which the build environment for this repo didn't have. Generate the lock file once on your machine; CI then installs with `--require-hashes` automatically:
+- **CI** ([`.github/workflows/tests.yml`](.github/workflows/tests.yml)) runs every test on each push and pull request, with a read-only token, actions pinned to commit SHAs, and no credentials left on disk. It installs only what `requirements.lock` lists, every file hash-checked: no pip self-upgrade and no package build, since either would download unchecked code. The build backend (`setuptools`) is pinned exactly too.
+- **Hash-locked installs.** `requirements.lock` pins all 37 packages with their hashes. To regenerate it after changing a pin:
 
   ```bash
   uv pip compile pyproject.toml --extra dev --universal --generate-hashes -o requirements.lock
@@ -197,6 +205,13 @@ By default it sits in front of the built-in Acme demo tools. To protect a real M
 4. ✅ **Evidence** — hash-chained log with optional signing key, `verify`, anchors, verifiable retention, full demo
 
 After v1 (see the design doc): signed policy bundles and per-team enforcement sidecars, data-catalog tags instead of hand-listed fields, per-tenant evidence reports, and purpose tags that follow data into training sets.
+
+## What OtterGate is not
+
+OtterGate has no web server, database, HTML output or login of its own: it's a local process that speaks MCP over stdio, and whoever starts it is the operator. So SQL injection, cross-site scripting, CORS and session cookies don't apply to it directly. Two things to know when you put it in front of real systems:
+
+- **Tool results are data, not HTML.** OtterGate passes text through as JSON strings (with personal data masked). An agent app that renders tool output as raw HTML must escape it, or a malicious ticket could carry a script into that app's UI.
+- **Tools still validate their own inputs.** OtterGate checks argument types against each tool's schema, but a tool that builds SQL or shell commands from its arguments must still use parameterized queries and safe APIs.
 
 ## Platform support
 

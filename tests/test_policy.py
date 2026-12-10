@@ -15,6 +15,7 @@ purposes:
   refund_request:
     description: Refund an order
     legal_basis: contract
+    unscoped_reason: Test purpose that only reads synthetic demo data.
     allowed_tools: [get_order, issue_refund]
     allowed_fields:
       get_order: [order_id, total]
@@ -93,6 +94,7 @@ def test_duplicate_keys_are_refused_not_silently_overwritten():
     sneaky = VALID + b"""  refund_request:
     description: Same name, wider access
     legal_basis: contract
+    unscoped_reason: Test purpose that only reads synthetic demo data.
     allowed_tools: [export_customers]
     text_tools: [export_customers]
     obligations:

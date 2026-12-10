@@ -1,6 +1,6 @@
 [project]
 name = "ottergate"
-version = "1.0.1"
+version = "1.1.0"
 description = "A privacy gateway for AI agents: purpose limitation and data minimization on MCP tool calls."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -22,7 +22,7 @@ dev = ["pytest==9.1.1"]
 ottergate = "ottergate.cli:main"
 
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools==84.2.1"]  # exact, like every other dependency
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

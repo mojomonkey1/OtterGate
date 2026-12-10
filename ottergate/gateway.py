@@ -33,6 +33,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import time
 import re
 import uuid
 from typing import Any
@@ -70,6 +71,48 @@ def _declared_tools(listing: types.ListToolsResult) -> dict[str, frozenset[str]]
         tool.name: frozenset((tool.input_schema or {}).get("properties", {}).keys())
         for tool in listing.tools
     }
+
+
+def _tool_schemas(listing: types.ListToolsResult) -> dict[str, dict[str, Any]]:
+    return {tool.name: dict(tool.input_schema or {}) for tool in listing.tools}
+
+
+_JSON_TYPES: dict[str, Any] = {
+    "string": lambda v: isinstance(v, str),
+    "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+    "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+    "boolean": lambda v: isinstance(v, bool),
+    "array": lambda v: isinstance(v, list),
+    "object": lambda v: isinstance(v, dict),
+    "null": lambda v: v is None,
+}
+
+
+def _matches(value: Any, schema: Any) -> bool:
+    """A light check of one argument against its schema: type (including
+    `anyOf`/`oneOf` of types) and `enum`. Anything more detailed is left to the
+    tool's own validation; this stops the wrong *kind* of value at the gateway."""
+    if not isinstance(schema, dict):
+        return True
+    if "enum" in schema and value not in schema["enum"]:
+        return False
+    options = schema.get("anyOf") or schema.get("oneOf")
+    if isinstance(options, list) and options:
+        return any(_matches(value, option) for option in options)
+    declared = schema.get("type")
+    if declared is None:
+        return True
+    kinds = declared if isinstance(declared, list) else [declared]
+    return any(_JSON_TYPES.get(kind, lambda v: True)(value) for kind in kinds)
+
+
+def _check_arguments(args: dict[str, Any], schema: dict[str, Any]) -> bool:
+    """True if every required argument is present and every argument is the declared kind."""
+    required = schema.get("required") or []
+    if any(name not in args for name in required if isinstance(name, str)):
+        return False
+    properties = schema.get("properties") or {}
+    return all(_matches(value, properties.get(name)) for name, value in args.items())
 
 
 def _text_result(text: str) -> types.CallToolResult:
@@ -235,9 +278,13 @@ def _default_operator() -> str:
             return getpass.getuser()
 
 
-def check_session(policy: Policy, purpose: str, subject: str | None) -> Purpose:
-    """Check a purpose and subject against the policy before anything starts. Raises PolicyError."""
+def check_session(policy: Policy, purpose: str, subject: str | None, operator: str | None = None) -> Purpose:
+    """Check a purpose, subject and operator against the policy before anything starts. Raises PolicyError."""
     active = policy.purpose(purpose)
+    if active.allowed_operators is not None:
+        who = operator or _default_operator()
+        if who not in active.allowed_operators:
+            raise PolicyError(f"account {who!r} may not start a {purpose!r} session")
     binding = active.subject
     if binding is not None and not subject:
         raise PolicyError(f"purpose {purpose!r} is bound to one {binding.field} per session; a subject is required")
@@ -266,27 +313,32 @@ def build_gateway(
     Raises PolicyError straight away on any mismatch, so a misconfigured
     gateway never starts.
     """
-    active = check_session(policy, purpose, subject)
+    operator = operator or _default_operator()
+    active = check_session(policy, purpose, subject, operator)
     allowed_tools = frozenset(active.allowed_tools)
+    limits = active.limits
     binding = active.subject
     session_id = session_id or uuid.uuid4().hex[:12]
-    operator = operator or _default_operator()
 
     @contextlib.asynccontextmanager
     async def lifespan(_server: Server[Any]):
         # One connection to the real tools, held open for the gateway's lifetime.
         async with Client(downstream) as tools:
-            declared = _declared_tools(await tools.list_tools())
+            listing = await tools.list_tools()
+            declared = _declared_tools(listing)
             audit.record(
                 event="session_start", session=session_id, purpose=purpose, operator=operator,
                 subject=subject,
                 policy_sha256=policy.sha256, gateway_version=__version__,
                 allowed_tools=sorted(allowed_tools),
                 unavailable_tools=sorted(allowed_tools - declared.keys()),
+                unscoped=active.subject is None,
+                limits=limits.model_dump(),
             )
             try:
                 # IDs proven to belong to this session's subject, by field name.
-                yield {"tools": tools, "declared": declared, "verified": {}}
+                yield {"tools": tools, "declared": declared, "schemas": _tool_schemas(listing),
+                       "verified": {}, "started": time.monotonic(), "calls": 0, "per_tool": {}}
             finally:
                 audit.record(event="session_end", session=session_id)
 
@@ -294,6 +346,7 @@ def build_gateway(
         tools: Client = ctx.lifespan_context["tools"]
         listing = await tools.list_tools(cursor=params.cursor if params else None)
         ctx.lifespan_context["declared"].update(_declared_tools(listing))
+        ctx.lifespan_context["schemas"].update(_tool_schemas(listing))
         cleaned = (_clean_tool(tool) for tool in listing.tools if tool.name in allowed_tools)
         visible = [tool for tool in cleaned if tool is not None]
         return types.ListToolsResult(tools=visible, next_cursor=listing.next_cursor)
@@ -405,6 +458,20 @@ def build_gateway(
         provided = dict(params.arguments or {})
         base = dict(event="tool_call", session=session_id, purpose=purpose)
 
+        # Session limits come first: every attempt counts, and an expired or
+        # exhausted session refuses everything.
+        state = ctx.lifespan_context
+        state["calls"] += 1
+        over = None
+        if time.monotonic() - state["started"] > limits.max_session_minutes * 60:
+            over = "session_expired"
+        elif state["calls"] > limits.max_calls_per_session:
+            over = "call_limit"
+        if over is not None:
+            audit.record(**base, tool=None, reason=over, decision="blocked", outcome="not_forwarded",
+                         argument_count=len(provided))
+            return _text_result(GENERIC_DENIAL)
+
         try:
             blocked = check(params.name, declared)
             if blocked is None and len(json.dumps(provided, default=str)) > MAX_ARGUMENT_BYTES:
@@ -426,6 +493,17 @@ def build_gateway(
         cited = {}
 
         try:
+            schema = state["schemas"].get(params.name, {})
+            if not _check_arguments(forwarded, schema):
+                audit.record(**base, tool=params.name, **names, reason="invalid_arguments",
+                             decision="blocked", outcome="not_forwarded")
+                return _text_result(GENERIC_DENIAL)
+        except Exception as err:  # noqa: BLE001 - fail closed
+            audit.record(**base, tool=params.name, **names, reason="policy_error", error_type=type(err).__name__,
+                         decision="blocked", outcome="not_forwarded")
+            return _text_result(GENERIC_DENIAL)
+
+        try:
             wrong_subject = check_subject_before(params.name, forwarded, verified)
             if wrong_subject is not None:
                 cited = _citations(active, Principle.PURPOSE_LIMITATION)
@@ -435,6 +513,13 @@ def build_gateway(
             audit.record(**base, tool=params.name, **names, **wrong_subject, **cited,
                          decision="blocked", outcome="not_forwarded")
             return _text_result(GENERIC_DENIAL)
+
+        tool_limit = limits.max_calls_per_tool.get(params.name)
+        if tool_limit is not None and state["per_tool"].get(params.name, 0) >= tool_limit:
+            audit.record(**base, tool=params.name, **names, reason="tool_call_limit", decision="blocked",
+                         outcome="not_forwarded")
+            return _text_result(GENERIC_DENIAL)
+        state["per_tool"][params.name] = state["per_tool"].get(params.name, 0) + 1
 
         logged = dict(**base, tool=params.name, decision="allowed", **names)
 

@@ -107,6 +107,28 @@ class SubjectBinding(BaseModel):
     tools: dict[str, SubjectCheck] = Field(min_length=1)
 
 
+class Limits(BaseModel):
+    """Per-session limits. Defaults apply even when a purpose doesn't set them,
+    so no session is unlimited or never-ending."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    max_calls_per_session: int = Field(default=200, ge=1, le=100_000)
+    """Every call attempt counts, allowed or blocked: a runaway or hijacked agent stops here."""
+    max_session_minutes: int = Field(default=60, ge=1, le=24 * 60)
+    """After this, every call is refused; the operator starts a new session."""
+    max_calls_per_tool: dict[str, int] = Field(default_factory=dict)
+    """Per tool, how many calls may go through in one session (e.g. one refund)."""
+
+    @field_validator("max_calls_per_tool")
+    @classmethod
+    def _positive(cls, value: dict[str, int]):
+        bad = [k for k, v in value.items() if not isinstance(v, int) or isinstance(v, bool) or v < 1]
+        if bad:
+            raise ValueError(f"max_calls_per_tool must be whole numbers of at least 1: {bad}")
+        return value
+
+
 class Purpose(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
@@ -122,7 +144,18 @@ class Purpose(BaseModel):
     """The field that marks a record, for counting against max_records_per_call.
     Defaults to the subject field when the purpose is locked to one customer."""
     subject: SubjectBinding | None = None
+    unscoped_reason: str | None = Field(default=None, min_length=20, max_length=500)
+    """Required when there's no `subject`: a written reason this purpose may read
+    any customer's records, so that's always a reviewed decision, never an omission."""
+    allowed_operators: tuple[str, ...] | None = None
+    """If set, only these OS accounts may start a session for this purpose."""
+    limits: Limits = Field(default_factory=Limits)
     obligations: tuple[Obligation, ...] = Field(min_length=1)
+
+    @field_validator("allowed_operators", mode="before")
+    @classmethod
+    def _operators_to_tuple(cls, value):
+        return tuple(value) if isinstance(value, list) else value
 
     @field_validator("allowed_tools", mode="before")
     @classmethod
@@ -168,6 +201,18 @@ class Purpose(BaseModel):
                 raise ValueError(f"allowed_fields for {tool} has invalid field names: {bad}")
         if not any(o.principle is Principle.DATA_MINIMIZATION for o in self.obligations):
             raise ValueError("every purpose needs at least one data_minimization obligation")
+        if self.subject is None and self.unscoped_reason is None:
+            raise ValueError("a purpose without a subject (customer lock) needs unscoped_reason explaining why "
+                             "it may read any customer's records")
+        if self.subject is not None and self.unscoped_reason is not None:
+            raise ValueError("unscoped_reason only applies to purposes without a subject")
+        stray_limits = set(self.limits.max_calls_per_tool) - set(self.allowed_tools)
+        if stray_limits:
+            raise ValueError(f"limits.max_calls_per_tool names tools not in allowed_tools: {sorted(stray_limits)}")
+        if self.allowed_operators is not None and (
+            not self.allowed_operators or len(set(self.allowed_operators)) != len(self.allowed_operators)
+        ):
+            raise ValueError("allowed_operators must list each account once, and at least one")
         if self.max_records_per_call is not None and self.record_field is None and self.subject is None:
             raise ValueError("max_records_per_call needs record_field (or a subject) to know what a record is")
         if not any(o.principle is Principle.PURPOSE_LIMITATION for o in self.obligations):

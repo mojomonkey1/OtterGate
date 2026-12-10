@@ -211,6 +211,7 @@ purposes:
   notes:
     description: test
     legal_basis: test
+    unscoped_reason: Test purpose that only reads synthetic demo data.
     allowed_tools: [get_ticket]
     text_tools: [get_ticket]
     obligations:

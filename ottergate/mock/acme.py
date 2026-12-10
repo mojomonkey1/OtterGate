@@ -135,8 +135,9 @@ def build_acme_server() -> MCPServer:
         order = ORDERS.get(order_id)
         if order is None:
             return {"error": f"no order {order_id}"}
-        if amount > order["total"]:
-            return {"error": "refund exceeds order total"}
+        already = sum(r["amount"] for r in refunds if r["order_id"] == order_id)
+        if amount <= 0 or already + amount > order["total"]:
+            return {"error": "refund must be positive and can't exceed what's left on the order"}
         refund = {"refund_id": f"R-{len(refunds) + 1:04d}", "order_id": order_id, "amount": amount, "status": "issued"}
         refunds.append(refund)
         return refund

@@ -83,7 +83,9 @@ async def test_failed_tool_call_is_logged_as_tool_error(audit, open_policy):
         await agent.call_tool("get_order", {"order_id": "1042"})
 
     first, second = tool_calls(audit)
-    assert (first["decision"], first["outcome"]) == ("allowed", "tool_error")
+    # A wrong-type argument is now stopped at the gateway, before the tool;
+    # either way it is never logged as a successful call.
+    assert (first["decision"], first["outcome"], first["reason"]) == ("blocked", "not_forwarded", "invalid_arguments")
     assert (second["decision"], second["outcome"]) == ("allowed", "ok")
 
 
