@@ -2,6 +2,42 @@
 
 Every milestone gets the same review before it goes up for merge. Newest first.
 
+# Milestone 2.1: one customer per session
+
+**Scope:** subject binding in the policy and gateway, the `--subject` option, and the demo.
+
+## What was checked and came back clean
+
+- **Same scans as before.** No new dependencies (the only new import is Python's built-in `json`), no risky calls, no hidden characters, file permissions unchanged.
+- **ID tricks all failed:** different case, leading or trailing spaces, a letter O for a zero, a hidden null, a comma-joined pair, a wildcard, an empty ID, a missing argument, and order IDs sent as a number, list, object or null.
+- **Ordering tricks failed:** looking up another customer's order (withheld) doesn't unlock a refund on it, and verified IDs don't carry over to a new session.
+- **Startup is fail closed:** a locked purpose without `--subject` won't start, an unlocked purpose refuses one, and unprintable or oversized IDs are refused.
+
+## Findings and fixes
+
+These came from testing with a hostile tool server, one that returns data it shouldn't. Each was confirmed leaking before the fix, and each now has a test.
+
+| # | Finding | Severity | Fix |
+| --- | --- | --- | --- |
+| 1 | Error results passed through unchecked, so error text could carry another customer's data. | Medium | In a locked session, error text never passes through; the agent gets a generic failure. |
+| 2 | A result could carry the right customer ID at the top and another customer's record nested inside. | Medium | Every mention of the customer field, at any depth, must be the session's customer. Too-deep nesting is withheld. |
+| 3 | Duplicate JSON keys let the checker and the agent read different customer IDs. | Medium | Results with duplicate keys are withheld. |
+| 4 | A result's structured copy and text copy could disagree, and only one was checked. | Medium | Both must agree, or the result is withheld. |
+| 5 | `get_customer` checked the ID asked for, but not the record returned. | Medium | Every result that carries a customer ID is checked, whatever the tool's rule. |
+
+## Mutation testing
+
+Each protection was deliberately broken, one at a time. Three removals weren't caught at first because another layer happened to stop the attack, so a test aimed at each one alone was added. One remaining survivor can't be exploited: refusing non-text order IDs, which can never match a stored text ID anyway, so it's kept as an extra layer.
+
+## Decision: the session's customer ID is logged
+
+The log's rule is "names, never values", and a customer ID is personal data (pseudonymous). It's logged once, at session start, on purpose: it comes from the operator, not the agent, and without it nobody could answer "what did agents do with this customer's data?", which is exactly what a data subject access request asks. Other customers' IDs are never logged, even when an agent tries them.
+
+## Known gaps, carried forward
+
+- **Data without a customer ID can't be traced to a person.** A record with no `customer_id` field (for example, just a name and address) is only caught for `result_must_match` tools. Field allow-lists in milestone 3 close most of this.
+- **Read-only checks run after the tool.** For `result_must_match` tools the read happens, and only the result is withheld. That's why tools that change data must use `requires_verified` instead.
+
 # Milestone 2: purpose and blocking
 
 **Scope:** the policy loader, purpose enforcement in the gateway, the CLI, the shipped policy, and the dependency list. Milestone 1 code was re-checked too.

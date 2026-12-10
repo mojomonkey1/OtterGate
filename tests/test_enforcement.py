@@ -24,6 +24,7 @@ def audit(tmp_path):
 
 
 def refund_gateway(audit, acme_policy, **kw):
+    kw.setdefault("subject", "C-001")
     return build_gateway(build_acme_server(), audit, policy=acme_policy, purpose="refund_request", **kw)
 
 
@@ -107,10 +108,11 @@ async def test_undeclared_arguments_are_stripped_before_forwarding(tmp_path):
 
 async def test_allowed_calls_still_work(audit, acme_policy):
     async with Client(refund_gateway(audit, acme_policy)) as agent:
+        await agent.call_tool("get_order", {"order_id": "1042"})
         result = await agent.call_tool("issue_refund", {"order_id": "1042", "amount": 49.99, "reason": "cracked lid"})
     assert not result.is_error
-    [call] = tool_calls(audit)
-    assert (call["decision"], call["outcome"], call["purpose"]) == ("allowed", "ok", "refund_request")
+    lookup, refund = tool_calls(audit)
+    assert (refund["decision"], refund["outcome"], refund["purpose"]) == ("allowed", "ok", "refund_request")
 
 
 async def test_session_start_records_purpose_operator_and_policy_hash(audit, acme_policy):
