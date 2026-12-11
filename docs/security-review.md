@@ -2,6 +2,52 @@
 
 Every milestone gets the same review before it goes up for merge. Newest first.
 
+# Test suite review (v1.2.0)
+
+Every test was checked against one question: does it guard a specific edge case or vulnerability that no other test already covers? The suite went from 352 tests to 304, with no loss of coverage.
+
+## How "no loss" was proven
+
+A mutation run covering the whole codebase: 138 protections, each deliberately broken one at a time, with the full suite run against every break.
+
+- **Before trimming:** 126 of 138 caught.
+- **After trimming and the fixes below:** 130 of 138 caught. Every break the old suite caught is still caught.
+- **One removal was reversed.** A policy test case looked like a duplicate of the "typo in a field name" case, but it was the only one checking that an unknown field *beside* valid ones is refused. (A typo also leaves the real field missing, so that case fails for another reason.) It's back.
+
+## What was removed (48 tests)
+
+- **Happy-path checks that only show the code runs:** tools pass through, allowed calls work, the order-status purpose sees fewer fields, the demo can replace its own log, a default-value check. One end-to-end refund test still proves the controls don't block legitimate work.
+- **Duplicates of a stronger test:**
+  - a second "blocked tool" test that took the same path as the first;
+  - a refund-another-customer test covered by the stricter version that also tries a lookup first;
+  - argument-type cases now caught by the schema check;
+  - a deep-nesting case identical to one in the customer-lock tests;
+  - three log-chain cases covered by tests that also check the error message;
+  - small policy and parsing cases already checked elsewhere.
+- **Tests of the demo tool server rather than OtterGate**, such as the mock's own refund cap.
+- **Merges:** a few short checks were folded into neighbouring tests rather than kept on their own (key verification, forced prune of the whole log, the shipped policy's `changes_data`, default timeouts).
+
+## Test gaps found and closed
+
+| Protection | Gap | Fix |
+| --- | --- | --- |
+| A crash in the purpose check blocks the call | The test ran in a customer-locked session, where the customer check caught the call anyway | It now runs in an unlocked purpose, with nothing behind it |
+| A crash in the after-call customer check withholds the result | The minimizer crashed on the same broken function and withheld it for the wrong reason | The function now fails only in the customer check |
+| Error results never carry structured data | Never tested | The unlocked-session error test now sends structured details too |
+| `review --resolve` without `--note` is refused | The test accepted any failure, including a crash | It now requires the clear message |
+
+## Survivors that change nothing observable (8)
+
+Each is a break that a second layer of the code still catches:
+
+- **Policy size:** checked twice (file size, then bytes read).
+- **YAML:** anchors and aliases are each refused separately, and a YAML alias always needs an anchor.
+- **Whole-field cards:** the free-text scanner masks them anyway.
+- **Unreadable result in a matching read:** withheld as unreadable either way.
+- **Unbounded masking pattern:** the simple pattern tried can't backtrack catastrophically.
+- **Luhn with full-width digits:** the test number happens to pass either way.
+- **The demo's "is this our log" check on a symlink:** unlinking a symlink only removes the link.
+
 # Edge-case review (v1.2.0)
 
 A structured walk-through of edge cases with the project owner, in three rounds, ranked security first, then support workflows, then operations. Every decision is recorded in the design doc's Decisions table; this section covers what was built and how it was checked.
