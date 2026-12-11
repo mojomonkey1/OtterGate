@@ -17,6 +17,16 @@
 # - limits: calls per session, minutes per session, and calls per tool.
 #   Defaults (200 calls, 60 minutes) apply even if a purpose sets none.
 # - allowed_operators (optional): the OS accounts that may start a session.
+# - changes_data: tools that change something. If one times out or the tool
+#   server disconnects, the outcome is unknown: the session ends and the call
+#   is flagged for `ottergate review`. In a customer-locked purpose, each must
+#   use requires_verified.
+# - keep_numbers (optional): fields where long numbers (like tracking numbers)
+#   aren't masked, with a reason. Cards, SSNs, emails and phones still are.
+# - max_records_per_tool (optional): a higher record limit for a tool that
+#   returns a list, up to 100. Customer-locked purposes only, on tools with
+#   result_must_match.
+# - limits.tool_timeout_seconds: how long one call may take (default 30).
 # Citations are short labels and need privacy counsel review before anyone
 # relies on them.
 
@@ -35,8 +45,14 @@ purposes:
     allowed_fields:
       get_ticket: [ticket_id, customer_id, order_id, subject, body]
       get_customer: [customer_id, name, email]
-      get_order: [order_id, customer_id, items.sku, items.qty, items.price, total, status, payment_last4]
+      get_order: [order_id, customer_id, items.sku, items.qty, items.price, total, status, tracking_number,
+                  payment_last4]
       issue_refund: [refund_id, order_id, amount, status]
+    keep_numbers:
+      get_order:
+        fields: [tracking_number]
+        reason: Agents give customers their carrier tracking number when a refund depends on delivery.
+    changes_data: [issue_refund]
     max_records_per_call: 1
     # One customer per session. The operator names the customer at start
     # (--subject); every tool must prove the call is about that customer.
@@ -48,11 +64,13 @@ purposes:
         get_order:    {result_must_match: true, verifies: [order_id]}
         issue_refund: {requires_verified: order_id}   # changes data: checked before it runs
     # Session guardrails: one refund per session, and the session ends after
-    # 30 minutes or 25 calls, whichever comes first.
+    # 30 minutes or 25 calls, whichever comes first. A tool call that takes
+    # longer than 30 seconds fails.
     limits:
       max_calls_per_session: 25
       max_session_minutes: 30
       max_calls_per_tool: {issue_refund: 1}
+      tool_timeout_seconds: 30
     obligations:
       - id: gdpr-5-1-b
         cite: "GDPR Art. 5(1)(b), purpose limitation"

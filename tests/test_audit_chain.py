@@ -335,7 +335,7 @@ def test_keyed_prune_records_are_signed(tmp_path, monkeypatch):
 
 def test_pruning_everything_still_verifies(tmp_path, monkeypatch):
     log, _ = aged_log(tmp_path, monkeypatch)
-    prune(log, 1, now=datetime(2027, 1, 1, tzinfo=timezone.utc))
+    prune(log, 1, now=datetime(2027, 1, 1, tzinfo=timezone.utc), force=True)
     assert len(log.entries()) == 1 and verify_log(log.path).ok
 
 

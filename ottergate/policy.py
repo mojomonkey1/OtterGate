@@ -119,6 +119,9 @@ class Limits(BaseModel):
     """After this, every call is refused; the operator starts a new session."""
     max_calls_per_tool: dict[str, int] = Field(default_factory=dict)
     """Per tool, how many calls may go through in one session (e.g. one refund)."""
+    tool_timeout_seconds: int = Field(default=30, ge=1, le=300)
+    """How long one tool call may take. A slow tool gets a generic failure; a slow
+    data-changing tool also ends the session and is flagged for human review."""
 
     @field_validator("max_calls_per_tool")
     @classmethod
@@ -127,6 +130,27 @@ class Limits(BaseModel):
         if bad:
             raise ValueError(f"max_calls_per_tool must be whole numbers of at least 1: {bad}")
         return value
+
+
+class KeepNumbers(BaseModel):
+    """Fields of one tool where long numbers (like tracking numbers) are not masked.
+
+    Only the "long number" rule is lifted. Card numbers (checksum-valid), SSNs,
+    emails and phone numbers are still masked inside these fields.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    fields: tuple[str, ...] = Field(min_length=1)
+    reason: str = Field(min_length=20, max_length=500)
+
+    @field_validator("fields", mode="before")
+    @classmethod
+    def _fields_to_tuple(cls, value):
+        return tuple(value) if isinstance(value, list) else value
+
+
+MAX_RECORDS_OVERRIDE = 100
 
 
 class Purpose(BaseModel):
@@ -149,12 +173,28 @@ class Purpose(BaseModel):
     any customer's records, so that's always a reviewed decision, never an omission."""
     allowed_operators: tuple[str, ...] | None = None
     """If set, only these OS accounts may start a session for this purpose."""
+    changes_data: tuple[str, ...] = ()
+    """Tools that change something (a refund, an update). A timeout or lost
+    connection on one of these leaves the outcome unknown: the session ends and
+    the call is flagged for human review. In customer-locked purposes, each must
+    use `requires_verified`, so it can only act on a record already checked."""
+    keep_numbers: dict[str, KeepNumbers] = Field(default_factory=dict)
+    """Per tool, fields where long numbers pass unmasked, with a written reason."""
+    max_records_per_tool: dict[str, int] = Field(default_factory=dict)
+    """Per tool, a record limit that replaces max_records_per_call (up to 100).
+    Only in customer-locked purposes, on tools that check every result belongs
+    to the customer (result_must_match)."""
     limits: Limits = Field(default_factory=Limits)
     obligations: tuple[Obligation, ...] = Field(min_length=1)
 
     @field_validator("allowed_operators", mode="before")
     @classmethod
     def _operators_to_tuple(cls, value):
+        return tuple(value) if isinstance(value, list) else value
+
+    @field_validator("changes_data", mode="before")
+    @classmethod
+    def _changes_to_tuple(cls, value):
         return tuple(value) if isinstance(value, list) else value
 
     @field_validator("allowed_tools", mode="before")
@@ -229,7 +269,51 @@ class Purpose(BaseModel):
             needed = {c.requires_verified for c in self.subject.tools.values() if c.requires_verified}
             if needed - verifiable:
                 raise ValueError(f"requires_verified IDs that no tool verifies: {sorted(needed - verifiable)}")
+        self._check_changes_data()
+        self._check_keep_numbers()
+        self._check_record_overrides()
         return self
+
+    def _check_changes_data(self) -> None:
+        if len(set(self.changes_data)) != len(self.changes_data):
+            raise ValueError("changes_data lists a tool more than once")
+        stray = set(self.changes_data) - set(self.allowed_tools)
+        if stray:
+            raise ValueError(f"changes_data names tools not in allowed_tools: {sorted(stray)}")
+        if self.subject is not None:
+            # A check after the call runs too late for a tool that changes things.
+            unchecked = [t for t in self.changes_data if self.subject.tools[t].requires_verified is None]
+            if unchecked:
+                raise ValueError(f"data-changing tools in a customer-locked purpose need requires_verified: "
+                                 f"{sorted(unchecked)}")
+
+    def _check_keep_numbers(self) -> None:
+        for tool, rule in self.keep_numbers.items():
+            if tool not in self.allowed_fields:
+                raise ValueError(f"keep_numbers names a tool without allowed_fields: {tool}")
+            if len(set(rule.fields)) != len(rule.fields):
+                raise ValueError(f"keep_numbers for {tool} lists a field more than once")
+            not_allowed = [f for f in rule.fields if f not in self.allowed_fields[tool]]
+            if not_allowed:
+                raise ValueError(f"keep_numbers for {tool} names fields not in its allowed_fields: {not_allowed}")
+
+    def _check_record_overrides(self) -> None:
+        if not self.max_records_per_tool:
+            return
+        if self.subject is None:
+            raise ValueError("max_records_per_tool needs a customer-locked purpose (subject)")
+        for tool, limit in self.max_records_per_tool.items():
+            if tool not in self.allowed_fields:
+                raise ValueError(f"max_records_per_tool names a tool without allowed_fields: {tool}")
+            if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= MAX_RECORDS_OVERRIDE:
+                raise ValueError(f"max_records_per_tool for {tool} must be 1 to {MAX_RECORDS_OVERRIDE}")
+            if not self.subject.tools[tool].result_must_match:
+                raise ValueError(f"max_records_per_tool for {tool} needs result_must_match, so every record "
+                                 f"is checked against the customer")
+
+    def record_limit(self, tool: str) -> int | None:
+        """How many records one call to `tool` may return, or None for no limit."""
+        return self.max_records_per_tool.get(tool, self.max_records_per_call)
 
     @property
     def record_marker(self) -> str | None:

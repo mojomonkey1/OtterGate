@@ -5,7 +5,9 @@ Two rules, from the design doc:
 1. Field allow-list. A result keeps only the top-level fields the purpose
    lists for that tool. Everything else is dropped before the agent sees it.
 2. Free-text masking. Emails, phone numbers, card numbers and SSNs found
-   inside text are replaced with a placeholder.
+   inside text are replaced with a placeholder. Whole numbers sent as JSON
+   numbers are checked the same way, so a card number can't slip through by
+   not being a string.
    - Card numbers, other 13-19 digit numbers, and SSNs are masked everywhere,
      even when a whole field is one. No purpose in a support tool needs them.
    - An email or phone that *is* the whole value of an allowed top-level
@@ -102,11 +104,13 @@ class Masked:
         self.counts[kind] = self.counts.get(kind, 0) + 1
 
 
-def mask_text(text: str, found: Masked) -> str:
+def mask_text(text: str, found: Masked, keep_long_numbers: bool = False) -> str:
     """Replace emails, phone numbers, card numbers and SSNs in `text`.
 
     Invisible characters are stripped first, so they can't split a number or
-    an email to slip past the patterns.
+    an email to slip past the patterns. With `keep_long_numbers` (a policy
+    `keep_numbers` field), only the "long number" rule is lifted: a number that
+    passes the card checksum, an SSN, an email or a phone is still masked.
     """
     text = strip_invisible(text)
 
@@ -116,7 +120,7 @@ def mask_text(text: str, found: Masked) -> str:
 
     def digits(match: re.Match) -> str:
         kind = _classify_digits(match.group(0))
-        if kind is None:
+        if kind is None or (kind == "long_number" and keep_long_numbers):
             return match.group(0)
         found.add(kind)
         return PLACEHOLDERS[kind]
@@ -142,17 +146,40 @@ def _is_whole_contact(value: str) -> bool:
     return bool(_DIGIT_RUN.fullmatch(stripped)) and _classify_digits(stripped) == "phone"
 
 
-def mask_value(value: Any, found: Masked, depth: int = 0) -> Any:
-    """Mask every string inside `value`, at any depth, keys included."""
+def _number_as_text(value: Any) -> str | None:
+    """A whole number's digits, so a card number sent as a JSON number is checked
+    like one sent as text. Fractions (prices, amounts) and booleans are left alone."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return str(value)  # a huge int raises ValueError here; callers withhold the result
+    if isinstance(value, float) and value.is_integer() and abs(value) < 1e19:
+        return str(int(value))
+    return None
+
+
+def mask_value(value: Any, found: Masked, depth: int = 0, *, path: str = "",
+               keep: frozenset[str] = frozenset()) -> Any:
+    """Mask every string inside `value`, at any depth, keys included.
+
+    `path` is the dotted field path of `value` (list items share their list's
+    path), and `keep` the paths whose long numbers are exempt. Keys are always
+    masked in full.
+    """
     if depth > MAX_DEPTH:
         raise TooDeep()
     if isinstance(value, str):
-        return mask_text(value, found)
+        return mask_text(value, found, keep_long_numbers=path in keep)
+    digits = _number_as_text(value)
+    if digits is not None:
+        masked = mask_text(digits, found, keep_long_numbers=path in keep)
+        return value if masked == digits else masked
     if isinstance(value, dict):
-        return {mask_text(k, found) if isinstance(k, str) else k: mask_value(v, found, depth + 1)
+        return {mask_text(k, found) if isinstance(k, str) else k:
+                mask_value(v, found, depth + 1, path=f"{path}.{k}" if path else str(k), keep=keep)
                 for k, v in value.items()}
     if isinstance(value, list):
-        return [mask_value(v, found, depth + 1) for v in value]
+        return [mask_value(v, found, depth + 1, path=path, keep=keep) for v in value]
     return value
 
 
@@ -190,15 +217,20 @@ def _keep(value: Any, tree: dict[str, dict], path: str, removed: list[str], dept
     return value
 
 
-def minimize_record(record: dict[str, Any], allowed: tuple[str, ...]) -> Minimized:
+def minimize_record(record: dict[str, Any], allowed: tuple[str, ...],
+                    keep_numbers: tuple[str, ...] = ()) -> Minimized:
     """Keep only `allowed` fields (dotted paths reach inside objects), then mask
     personal data inside them.
 
     An object nested in an allowed field keeps only the sub-fields listed with
     dots (`items.sku`); with none listed, it comes through empty. So a field
     like `items` can't carry a name and address the policy never approved.
+
+    `keep_numbers` lists allowed fields (dotted paths) whose long numbers are
+    not masked; see `mask_text`.
     """
     tree = _field_tree(allowed)
+    keep = frozenset(keep_numbers)
     found = Masked()
     removed: list[str] = []
     kept: dict[str, Any] = {}
@@ -206,16 +238,19 @@ def minimize_record(record: dict[str, Any], allowed: tuple[str, ...]) -> Minimiz
         if key not in tree:
             removed.append(key)
             continue
-        if isinstance(value, str):
-            value = strip_invisible(value)
-            kind = _always_masked(value)
-            if kind is not None:
+        text = strip_invisible(value) if isinstance(value, str) else _number_as_text(value)
+        if text is not None:
+            kind = _always_masked(text)
+            if kind == "long_number" and key in keep:
+                kept[key] = value if not isinstance(value, str) else text  # exempted, with a reason
+            elif kind is not None:
                 found.add(kind)
                 kept[key] = PLACEHOLDERS[kind]
-            elif _is_whole_contact(value):
-                kept[key] = value  # the policy allowed this field, e.g. `email`
+            elif _is_whole_contact(text):
+                kept[key] = value if not isinstance(value, str) else text  # the policy allowed this field
             else:
-                kept[key] = mask_text(value, found)
+                masked = mask_text(text, found, keep_long_numbers=key in keep)
+                kept[key] = value if (masked == text and not isinstance(value, str)) else masked
         else:
-            kept[key] = mask_value(_keep(value, tree[key], key, removed, 1), found, 1)
+            kept[key] = mask_value(_keep(value, tree[key], key, removed, 1), found, 1, path=key, keep=keep)
     return Minimized(record=kept, removed=sorted(removed), masked=found)
