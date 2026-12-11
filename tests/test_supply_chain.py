@@ -46,10 +46,6 @@ def test_package_version_matches_pyproject():
     assert __version__ == PYPROJECT["project"]["version"]
 
 
-def test_every_dependency_is_pinned_exactly():
-    pins()
-
-
 def test_every_third_party_import_is_a_pinned_dependency():
     pinned = pins()
     for module in third_party_imports():

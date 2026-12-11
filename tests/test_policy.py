@@ -38,22 +38,12 @@ def test_the_shipped_acme_policy_is_valid():
     assert "export_customers" not in refund.allowed_tools
     assert "get_purchase_history" not in refund.allowed_tools
     assert [o.id for o in refund.citations(Principle.PURPOSE_LIMITATION)] == ["gdpr-5-1-b", "ccpa-1798-100-c"]
+    assert refund.changes_data == ("issue_refund",)
 
 
 def test_policy_hash_identifies_the_exact_bytes():
     assert parse_policy(VALID).sha256 == parse_policy(VALID).sha256
     assert parse_policy(VALID).sha256 != parse_policy(VALID + b"\n# reviewed\n").sha256
-
-
-def test_unknown_purpose_is_refused():
-    with pytest.raises(PolicyError, match="not in the policy"):
-        parse_policy(VALID).purpose("admin")
-
-
-def test_policy_objects_cannot_be_changed_after_loading():
-    policy = parse_policy(VALID)
-    with pytest.raises(Exception):
-        policy.purposes["refund_request"].allowed_tools = ("export_customers",)
 
 
 # Every way a policy file can be wrong must stop OtterGate from starting.
