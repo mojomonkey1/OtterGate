@@ -2,6 +2,41 @@
 
 Every milestone gets the same review before it goes up for merge. Newest first.
 
+# Edge-case review (v1.2.0)
+
+A structured walk-through of edge cases with the project owner, in three rounds, ranked security first, then support workflows, then operations. Every decision is recorded in the design doc's Decisions table; this section covers what was built and how it was checked.
+
+## What changed
+
+| Edge case | Before | Now |
+| --- | --- | --- |
+| A tool hangs | OtterGate waited forever, freezing the agent | Every call has a time limit (`limits.tool_timeout_seconds`, default 30, 1 to 300). A slow lookup fails; the session carries on. |
+| A refund times out or the tool server drops mid-refund | Logged as a plain gateway error; nobody would know money might have moved | Logged as `outcome_unknown` with `review_required`, counted against the refund limit, and the session ends. `ottergate review` lists these and exits 1 until someone signs each off with `--resolve`; the sign-off is a signed `review_resolved` entry naming the reviewer's OS account, with personal data in the note masked. |
+| Which tools change data | Not declared | `changes_data` per purpose. In customer-locked purposes, each must use `requires_verified`, so a check-after-the-fact can't be the only guard on a refund. |
+| The tool server crashes | Every later call failed one at a time, and the session stayed open | The session ends at the first lost connection, and later calls are refused without being forwarded. No reconnecting: it would reset what the session had verified. |
+| A field legitimately holds a long number (tracking numbers) | Always masked | `keep_numbers`: named fields, with a 20-500 character reason, lift only the long-number rule. Checksum-valid cards, SSNs, emails and phones are still masked there. Exempt fields are listed in each session's first log entry. |
+| A tool returns a list of the customer's records | Withheld by the one-record limit | `max_records_per_tool` (up to 100), only in customer-locked purposes and only on tools with `result_must_match`, so every record is still checked against the customer. |
+| `prune` on a log with a wrong clock, or one that would remove most of the log, or an unreviewed refund | Pruned anyway | Refused unless `--force`; a forced prune records `forced` and which checks it overrode. |
+
+Decided and documented, not built: "not found" and "blocked" stay identical (no record probing); one exact customer ID per session; guest orders are withheld until they get their own purpose; no refund total across sessions (the payment system's job); sessions keep the policy they started with; customer IDs stay in the log under GDPR Art. 17(3)(b) and (e), with crypto-shredding as the path at scale; log growth is handled by scheduled pruning; a new signing key means a new log file.
+
+## Found during this review
+
+| # | Finding | Severity | Fix |
+| --- | --- | --- | --- |
+| 1 | A card number sent as a JSON number (`4111111111111111`) instead of a string passed through unmasked: masking only looked at text. Present since masking was added in milestone 3. Reachable by any tool server that returns numbers as numbers. | Medium | Whole numbers (and whole-valued floats) are checked exactly like their text form, at any depth and in plain-text tool results too. Prices and other fractions, booleans and ordinary counts are untouched, and an allowed `phone` field keeps its number, just as with text. |
+| 2 | While adding the sign-off command, the lock was briefly taken outside the error handler, so a lock-file error would have crashed instead of stopping the session. Caught before commit. | Low (never shipped) | The lock is inside the handler again; any failure to write the log still stops the session. |
+| 3 | `review` prints fields from the log, so an edited unsigned log could carry terminal escape codes to the reviewer's screen. | Low | Printed fields are stripped of control characters and capped in length. |
+
+Known trade-off, documented: inside a `keep_numbers` field, a 13 to 19 digit number that fails the card checksum (a mistyped card) is not masked. That's the point of the exemption, so it's limited to fields named in the policy with a reason. Also, a 10-12 digit tracking number looks like a phone number and stays masked.
+
+## How it was checked
+
+- **Tests:** 75 new test cases, almost all in `tests/test_edge_cases.py` (352 in all), including a real tool server process that dies mid-call, slow tools against a 1-second limit, and the command line end to end.
+- **Mutation testing:** each of the 33 new protections was deliberately broken. 30 were caught on the first run. Of the three that survived, two were real test gaps, now closed (the slow-tool tests allowed enough time for the backstop to hide a missing client timeout, and nothing checked a phone number sent as a number), and the third is equivalent (treating `True` as a number changes nothing, since "True" has no digits).
+- **Scans:** no risky calls (`eval`, `exec`, shell, `pickle`) and no secrets in the new code; all Python is still plain ASCII with no hidden characters; no new dependencies, so the lock file and CI are unchanged; mypy is clean.
+- **Not measured this round:** line coverage. The coverage tool wasn't available in this environment; the mutation run is the stronger check for the new code.
+
 # Code review checklist (v1.1.0)
 
 The whole codebase (code, tests, policy, CI, docs and all git history) checked against a standard seven-point checklist. Several items describe web apps; OtterGate has no web server, database, HTML or login, so for those the question asked was "what's this project's version of that risk?"

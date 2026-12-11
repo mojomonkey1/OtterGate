@@ -70,6 +70,7 @@ ORDERS: dict[str, dict] = {
         "items": [{"sku": "KETTLE-RED", "qty": 1, "price": 49.99}],
         "total": 49.99,
         "status": "delivered",
+        "tracking_number": "794612300015847",
         "shipping_address": "12 Larch Lane, Springfield, KY 40069",
         "payment_last4": "4417",
         "gift_message": "Happy birthday, Mom!",

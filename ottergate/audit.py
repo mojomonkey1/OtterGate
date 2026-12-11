@@ -18,7 +18,17 @@ Tamper evidence
      entry up to that point is still there, unchanged.
 - Retention pruning removes old entries from the start of the log and appends
   a `retention_prune` entry recording exactly what was removed, so pruning is
-  itself verifiable and can't be used to hide a quiet deletion.
+  itself verifiable and can't be used to hide a quiet deletion. It refuses to
+  run when something looks wrong (a clock in the future, more than half the
+  log going at once, or a call still waiting for review) unless forced, and a
+  forced prune says so in its entry.
+
+Human review
+- A data-changing call whose outcome is unknown (it timed out, or the tool
+  server disconnected) is logged with `outcome_unknown`. `open_reviews` lists
+  the ones nobody has signed off yet; `resolve_review` appends a
+  `review_resolved` entry naming the reviewer, so the sign-off is part of the
+  same tamper-evident chain.
 
 File safety
 - Owner-only (0600), never opened through a symlink, regular files only.
@@ -53,6 +63,14 @@ GENESIS = "0" * 64
 
 CHAIN_FIELDS = ("seq", "prev", "mac")
 """Fields the log adds itself. An event can't set them."""
+
+FUTURE_SKEW = timedelta(minutes=5)
+"""prune refuses a log whose newest entry is further in the future than this: the clock is probably wrong."""
+
+MAX_PRUNE_SHARE = 0.5
+"""prune refuses to remove more than this share of the log in one run, unless forced."""
+
+MAX_NOTE_CHARS = 500
 
 MIN_KEY_BYTES = 32
 MAX_KEY_BYTES = 4096
@@ -298,25 +316,49 @@ class AuditLog:
         return entry_hash(entry), seq + 1
 
     def record(self, **event: Any) -> dict:
+        try:
+            with self._locked():
+                return self._append_locked(event)
+        except AuditLogError:
+            raise
+        except OSError as err:  # the lock file couldn't be opened or locked
+            raise AuditLogError(f"can't write the audit log: {err.strerror or err}") from None
+
+    def _append_locked(self, event: dict[str, Any]) -> dict:
+        """Append one entry. The caller holds the lock."""
         clash = set(event) & {*CHAIN_FIELDS, "ts"}
         if clash:
             raise ValueError(f"events can't set {sorted(clash)}")
         try:
-            with self._locked():
-                prev, seq = self._tail()
-                entry = {"ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-                         **event, "seq": seq, "prev": prev}
-                if self.key is not None:
-                    entry["mac"] = _mac(self.key, entry_hash(entry))
-                with os.fdopen(_open_log(self.path), "ab") as f:
-                    f.write(canonical(entry) + b"\n")
-                    f.flush()
-                    os.fsync(f.fileno())
+            prev, seq = self._tail()
+            entry = {"ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                     **event, "seq": seq, "prev": prev}
+            if self.key is not None:
+                entry["mac"] = _mac(self.key, entry_hash(entry))
+            with os.fdopen(_open_log(self.path), "ab") as f:
+                f.write(canonical(entry) + b"\n")
+                f.flush()
+                os.fsync(f.fileno())
         except AuditLogError:
             raise
         except OSError as err:
             raise AuditLogError(f"can't write the audit log: {err.strerror or err}") from None
         return entry
+
+    def _read_verified_locked(self) -> tuple[list[bytes], list[dict]]:
+        """Read the whole log and verify it. The caller holds the lock."""
+        try:
+            with self.path.open("rb") as f:
+                lines = list(_bounded_lines(f))
+        except _LineTooLong:
+            raise AuditLogError("the log fails verification: a line is too long") from None
+        report = verify_lines(lines, key=self.key)
+        if not report.ok:
+            raise AuditLogError(f"the log fails verification: line {report.line}: {report.problem}")
+        entries = [parse_line(raw.rstrip(b"\n")) for raw in lines]
+        if self.key is None and any("mac" in e for e in entries):
+            raise AuditLogError("this log is signed; pass its key (--log-key) so new entries are signed too")
+        return lines, entries
 
     def entries(self) -> list[dict]:
         if not self.path.exists():
@@ -431,38 +473,71 @@ def verify_lines(lines: Iterator[bytes] | list[bytes], key: bytes | None = None,
 
 # --- Retention ----------------------------------------------------------------
 
-def prune(log: AuditLog, retention_days: int, now: datetime | None = None) -> int:
+class PruneRefused(AuditLogError):
+    """prune found something odd and stopped. `--force` overrides it, and the prune entry records that."""
+
+
+def _aware(ts: str) -> datetime:
+    value = datetime.fromisoformat(ts)
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def prune(log: AuditLog, retention_days: int, now: datetime | None = None, force: bool = False) -> int:
     """Remove entries older than `retention_days` from the start of the log.
 
     Refuses to touch a log that doesn't verify: pruning must never destroy
-    evidence of tampering. Appends a `retention_prune` entry recording what
-    was removed, and swaps the file in atomically. Returns entries removed.
+    evidence of tampering. Also refuses, unless `force`, when:
+    - the newest entry is more than 5 minutes in the future (a wrong clock
+      would make prune delete the wrong things),
+    - one run would remove more than half of the log, or all of it,
+    - an entry it would remove is a call still waiting for human review.
+    Appends a `retention_prune` entry recording what was removed (and which
+    checks were overridden), and swaps the file in atomically. Returns entries removed.
     """
     if retention_days < 1:
         raise ValueError("retention_days must be at least 1")
-    cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=retention_days)
+    now = now or datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=retention_days)
     with log._locked():
         # Read once, then verify and rewrite those exact bytes: nothing can change in between.
         try:
-            with log.path.open("rb") as f:
-                lines = list(_bounded_lines(f))
-        except _LineTooLong:
-            raise AuditLogError("refusing to prune a log that fails verification: a line is too long") from None
-        report = verify_lines(lines, key=log.key)
-        if not report.ok:
-            raise AuditLogError(f"refusing to prune a log that fails verification: line {report.line}: {report.problem}")
-        removed = 0
-        last_removed: dict[str, Any] | None = None
-        for raw in lines:
-            entry = parse_line(raw.rstrip(b"\n"))
-            if entry["event"] == "retention_prune" or datetime.fromisoformat(entry["ts"]) >= cutoff:
-                break
-            last_removed = entry
-            removed += 1
-        if removed == 0 or last_removed is None:
+            lines, entries = log._read_verified_locked()
+        except AuditLogError as err:
+            raise AuditLogError(f"refusing to prune: {err}") from None
+        if not entries:
             return 0
+        problems: list[str] = []
+        if max(_aware(e["ts"]) for e in entries) > now + FUTURE_SKEW:
+            problems.append("future_timestamp")
+        removed = 0
+        for entry in entries:
+            if entry["event"] == "retention_prune" or _aware(entry["ts"]) >= cutoff:
+                break
+            removed += 1
+        if removed == 0:
+            if problems and not force:
+                raise PruneRefused("refusing to prune: the newest entry is in the future (check the clock); "
+                                   "use --force to override")
+            return 0
+        last_removed = entries[removed - 1]
+        if removed == len(entries):
+            problems.append("removes_everything")
+        elif removed > len(entries) * MAX_PRUNE_SHARE:
+            problems.append("removes_over_half")
+        waiting = [e["seq"] for e in open_reviews(entries) if e["seq"] <= last_removed["seq"]]
+        if waiting:
+            problems.append("unresolved_reviews")
+        if problems and not force:
+            why = {
+                "future_timestamp": "the newest entry is in the future (check the clock)",
+                "removes_everything": f"it would remove every entry ({removed})",
+                "removes_over_half": f"it would remove {removed} of {len(entries)} entries, more than half",
+                "unresolved_reviews": f"entries waiting for review would be removed: {waiting[:10]}",
+            }
+            raise PruneRefused("refusing to prune: " + "; ".join(why[p] for p in problems)
+                               + ". Use --force to override; the prune entry will record it.")
         kept = lines[removed:]
-        last = parse_line(lines[-1].rstrip(b"\n"))
+        last = entries[-1]
         marker = {
             "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
             "event": "retention_prune",
@@ -473,6 +548,9 @@ def prune(log: AuditLog, retention_days: int, now: datetime | None = None) -> in
             "seq": last["seq"] + 1,
             "prev": entry_hash(last),
         }
+        if force:
+            marker["forced"] = True
+            marker["overrode"] = problems
         if log.key is not None:
             marker["mac"] = _mac(log.key, entry_hash(marker))
         fd, tmp = tempfile.mkstemp(dir=log.path.parent, prefix=f".{log.path.name}.", suffix=".tmp")
@@ -487,6 +565,41 @@ def prune(log: AuditLog, retention_days: int, now: datetime | None = None) -> in
             Path(tmp).unlink(missing_ok=True)
             raise
         return removed
+
+
+# --- Human review -------------------------------------------------------------
+
+def open_reviews(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Data-changing calls with an unknown outcome that nobody has signed off yet."""
+    resolved = {e.get("resolves") for e in entries if e.get("event") == "review_resolved"}
+    return [e for e in entries
+            if e.get("event") == "tool_call" and e.get("outcome") == "outcome_unknown"
+            and e.get("seq") not in resolved]
+
+
+def resolve_review(log: AuditLog, seq: int, note: str, reviewer: str) -> dict:
+    """Sign off one `outcome_unknown` call: append a `review_resolved` entry.
+
+    The log must verify first. The note is free text a person typed, so it's
+    masked like a tool result: an email or card number in it never lands in the log.
+    """
+    from ottergate.minimize import Masked, mask_text, strip_invisible
+
+    cleaned = strip_invisible(note).strip()
+    if not 1 <= len(cleaned) <= MAX_NOTE_CHARS:
+        raise ValueError(f"the note must be 1 to {MAX_NOTE_CHARS} characters")
+    found = Masked()
+    masked_note = mask_text(cleaned, found)
+    with log._locked():
+        _, entries = log._read_verified_locked()
+        target = next((e for e in open_reviews(entries) if e["seq"] == seq), None)
+        if target is None:
+            raise ValueError(f"entry #{seq} isn't a call waiting for review")
+        event: dict[str, Any] = dict(event="review_resolved", resolves=seq, session=target.get("session"),
+                                     tool=target.get("tool"), reviewer=reviewer, note=masked_note)
+        if found.counts:
+            event["note_masked"] = found.counts
+        return log._append_locked(event)
 
 
 def is_ottergate_log(path: str | Path) -> bool:

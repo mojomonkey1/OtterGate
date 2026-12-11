@@ -4,6 +4,7 @@
   demo     play the refund-agent scenario, then prove the log is tamper-evident
   verify   check an audit log's hash chain (and MACs, with --log-key)
   prune    remove audit entries older than the policy's retention period
+  review   list data-changing calls with an unknown outcome; sign one off with --resolve
   keygen   create a new secret key for signing the audit log
 """
 
@@ -22,8 +23,10 @@ import anyio
 import mcp_types as types
 from mcp import Client, StdioServerParameters, stdio_server
 
-from ottergate.audit import AuditLog, AuditLogError, generate_key, is_ottergate_log, load_key, prune, verify_log
-from ottergate.gateway import build_gateway, check_session
+from ottergate.audit import (AuditLog, AuditLogError, generate_key, is_ottergate_log, load_key, open_reviews, prune,
+                             resolve_review, verify_log)
+from ottergate.gateway import _default_operator, build_gateway, check_session
+from ottergate.minimize import strip_invisible
 from ottergate.mock.acme import build_acme_server
 from ottergate.policy import PolicyError, load_policy
 
@@ -188,13 +191,46 @@ def run_verify(log_path: Path, key_path: Path | None, anchor: str | None) -> int
     return 0 if report.ok else 1
 
 
-def run_prune(log_path: Path, policy_path: Path, key_path: Path | None) -> int:
+def run_prune(log_path: Path, policy_path: Path, key_path: Path | None, force: bool = False) -> int:
     policy = load_policy(policy_path)
     days = policy.audit.retention_days
-    removed = prune(AuditLog(log_path, key=_key(key_path)), days)
+    removed = prune(AuditLog(log_path, key=_key(key_path)), days, force=force)
     print(f"{log_path}: removed {removed} entries older than {days} days" if removed
           else f"{log_path}: nothing older than {days} days")
     return 0
+
+
+def run_review(log_path: Path, key_path: Path | None, resolve: int | None, note: str | None) -> int:
+    """List calls waiting for review (exit 1 if any, so a scheduled job can alert), or sign one off."""
+    key = _key(key_path)
+    if resolve is not None:
+        if not note:
+            raise SystemExit("ottergate: --resolve needs --note saying what you checked")
+        entry = resolve_review(AuditLog(log_path, key=key), resolve, note, _default_operator())
+        print(f"{log_path}: entry #{resolve} marked as reviewed by {entry['reviewer']} (entry #{entry['seq']})")
+        return 0
+    if note is not None:
+        raise SystemExit("ottergate: --note only goes with --resolve")
+    report = verify_log(log_path, key=key)
+    if not report.ok:
+        _show_report(report, str(log_path))
+        return 2
+    entries = AuditLog(log_path, key=key).entries()
+    customers = {e.get("session"): e.get("subject") for e in entries if e.get("event") == "session_start"}
+    waiting = open_reviews(entries)
+    if not waiting:
+        print(f"{log_path}: no calls need review")
+        return 0
+    print(f"{log_path}: {len(waiting)} call(s) need review. The tool may or may not have done its work;")
+    print("check the system it changes, then run: ottergate review --resolve ENTRY --note \"what you found\"\n")
+    def show(value: Any) -> str:
+        # An unsigned log could be edited to carry terminal escape codes; print plain text only.
+        return strip_invisible(str(value))[:128] if value is not None else "-"
+
+    for e in waiting:
+        print(f"  #{e['seq']}  {show(e.get('ts'))}  session {show(e.get('session'))}  tool {show(e.get('tool'))}  "
+              f"customer {show(customers.get(e.get('session')))}  ({show(e.get('failure', 'unknown'))})")
+    return 1
 
 
 def main() -> None:
@@ -229,6 +265,15 @@ def main() -> None:
     prune_cmd.add_argument("--policy", type=Path, required=True, help="policy file (YAML), for retention_days")
     prune_cmd.add_argument("--log", type=Path, default=DEFAULT_LOG, help="audit log path (JSONL)")
     prune_cmd.add_argument("--log-key", type=Path, help=key_help)
+    prune_cmd.add_argument("--force", action="store_true",
+                           help="prune even if the checks object (clock in the future, more than half the log, "
+                                "calls waiting for review); the prune entry records it")
+
+    review_cmd = commands.add_parser("review", help="list data-changing calls with an unknown outcome")
+    review_cmd.add_argument("--log", type=Path, default=DEFAULT_LOG, help="audit log path (JSONL)")
+    review_cmd.add_argument("--log-key", type=Path, help=key_help)
+    review_cmd.add_argument("--resolve", type=int, metavar="ENTRY", help="entry number to mark as reviewed")
+    review_cmd.add_argument("--note", help="what you checked (required with --resolve; masked before logging)")
 
     keygen_cmd = commands.add_parser("keygen", help="create a new log signing key (never overwrites)")
     keygen_cmd.add_argument("path", type=Path)
@@ -243,7 +288,9 @@ def main() -> None:
         elif args.command == "verify":
             raise SystemExit(run_verify(args.log, args.log_key, args.anchor))
         elif args.command == "prune":
-            raise SystemExit(run_prune(args.log, args.policy, args.log_key))
+            raise SystemExit(run_prune(args.log, args.policy, args.log_key, args.force))
+        elif args.command == "review":
+            raise SystemExit(run_review(args.log, args.log_key, args.resolve, args.note))
         elif args.command == "keygen":
             generate_key(args.path)
             print(f"Wrote a new key to {args.path} (owner-only). Keep it away from anyone who only reads logs.")

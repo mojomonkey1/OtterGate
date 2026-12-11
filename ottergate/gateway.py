@@ -19,13 +19,22 @@ in this order:
 Every step fails closed: a crash in any check blocks or withholds, and if the
 audit log can't be written, the session stops.
 
+Calls that run too long or lose the tool server:
+- Every call has a time limit (`limits.tool_timeout_seconds`).
+- A timed-out lookup just fails. A timed-out *data-changing* tool (the
+  purpose's `changes_data`) may or may not have done its work, so it's logged
+  as `outcome_unknown` with `review_required`, and the session ends.
+- If the tool server disconnects, the session ends at once; it never
+  reconnects (that would quietly reset what the session has verified).
+
 Logging rules (the log must never become a copy of personal data):
 - Anything the agent sends is untrusted, including tool names and argument
   names. We only log names the tool server declared; the rest is counted.
 - Error text from tools can echo data, so we log error codes, never messages.
 - Removed fields are logged by name, masked data by kind and count, never values.
 - `decision` is what OtterGate decided (allowed / blocked). `outcome` is what
-  actually happened (ok / tool_error / gateway_error / not_forwarded / withheld).
+  actually happened (ok / tool_error / gateway_error / timeout / outcome_unknown /
+  not_forwarded / withheld).
 """
 
 from __future__ import annotations
@@ -38,6 +47,7 @@ import re
 import uuid
 from typing import Any
 
+import anyio
 import mcp_types as types
 from mcp import Client, StdioServerParameters
 from mcp.server.lowlevel.server import Server
@@ -63,6 +73,8 @@ MAX_ARGUMENT_BYTES = 64_000
 """Arguments bigger than this are blocked before they reach the tool."""
 MAX_SCHEMA_BYTES = 64_000
 LOGGABLE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
+TIMEOUT_GRACE_SECONDS = 5
+"""Backstop on top of the client's own timeout, in case a reply never comes back at all."""
 
 
 def _declared_tools(listing: types.ListToolsResult) -> dict[str, frozenset[str]]:
@@ -334,6 +346,9 @@ def build_gateway(
                 unavailable_tools=sorted(allowed_tools - declared.keys()),
                 unscoped=active.subject is None,
                 limits=limits.model_dump(),
+                changes_data=sorted(active.changes_data),
+                keep_numbers={tool: list(rule.fields) for tool, rule in sorted(active.keep_numbers.items())},
+                max_records_per_tool=dict(sorted(active.max_records_per_tool.items())),
             )
             try:
                 # IDs proven to belong to this session's subject, by field name.
@@ -429,11 +444,13 @@ def build_gateway(
         if record is None:
             raise Withhold("unreadable_result")
         marker = active.record_marker
-        if active.max_records_per_call is not None and marker is not None:
+        record_limit = active.record_limit(name)
+        if record_limit is not None and marker is not None:
             records = _field_values(record, marker)
-            if _TOO_DEEP in records or len(records) > active.max_records_per_call:
+            if _TOO_DEEP in records or len(records) > record_limit:
                 raise Withhold("over_record_limit")
-        minimized = minimize_record(record, active.allowed_fields[name])
+        kept = active.keep_numbers.get(name)
+        minimized = minimize_record(record, active.allowed_fields[name], kept.fields if kept else ())
         text = json.dumps(minimized.record, indent=2, ensure_ascii=False)
         shaped = types.CallToolResult(
             content=[types.TextContent(type="text", text=text)],
@@ -461,6 +478,11 @@ def build_gateway(
         # Session limits come first: every attempt counts, and an expired or
         # exhausted session refuses everything.
         state = ctx.lifespan_context
+        if state.get("stopped"):
+            # A data-changing call with an unknown outcome, or a lost tool server, ended this session.
+            audit.record(**base, tool=None, reason="session_stopped", decision="blocked", outcome="not_forwarded",
+                         argument_count=len(provided))
+            return _text_result(GENERIC_FAILURE)
         state["calls"] += 1
         over = None
         if time.monotonic() - state["started"] > limits.max_session_minutes * 60:
@@ -522,14 +544,40 @@ def build_gateway(
         state["per_tool"][params.name] = state["per_tool"].get(params.name, 0) + 1
 
         logged = dict(**base, tool=params.name, decision="allowed", **names)
+        changes_data = params.name in active.changes_data
+        timeout = limits.tool_timeout_seconds
 
+        failure: str | None = None  # "timeout" or "connection_lost"
+        detail: dict[str, Any] = {}
         try:
-            result = await tools.call_tool(params.name, forwarded)
+            with anyio.fail_after(timeout + TIMEOUT_GRACE_SECONDS):
+                result = await tools.call_tool(params.name, forwarded, read_timeout_seconds=timeout)
+        except TimeoutError:
+            failure = "timeout"
         except MCPError as err:
-            audit.record(**logged, outcome="gateway_error", error_code=err.error.code)
-            return _text_result(GENERIC_FAILURE)
-        except Exception as err:  # noqa: BLE001 - lost connection, bad response, etc.
-            audit.record(**logged, outcome="gateway_error", error_type=type(err).__name__)
+            if err.error.code == types.REQUEST_TIMEOUT:
+                failure = "timeout"
+            elif err.error.code == types.CONNECTION_CLOSED:
+                failure = "connection_lost"
+            else:
+                # The tool server answered with an error: the call failed, and we know it.
+                audit.record(**logged, outcome="gateway_error", error_code=err.error.code)
+                return _text_result(GENERIC_FAILURE)
+        except Exception as err:  # noqa: BLE001 - broken connection or response: treat as lost
+            failure = "connection_lost"
+            detail = dict(error_type=type(err).__name__)
+
+        if failure is not None:
+            if changes_data:
+                # It may or may not have happened (a refund sent, or not). A human checks.
+                audit.record(**logged, outcome="outcome_unknown", failure=failure, review_required=True, **detail)
+            else:
+                audit.record(**logged, outcome="timeout" if failure == "timeout" else "gateway_error",
+                             failure=failure, **detail)
+            if changes_data or failure == "connection_lost":
+                state["stopped"] = failure
+                audit.record(event="session_stopped", session=session_id, reason=failure,
+                             tool=params.name)
             return _text_result(GENERIC_FAILURE)
 
         if binding is not None and result.is_error:

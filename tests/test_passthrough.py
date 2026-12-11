@@ -4,6 +4,7 @@ import pytest
 from mcp import Client
 
 from ottergate import AuditLog, build_gateway
+from ottergate.minimize import Masked, mask_text
 from ottergate.mock.acme import CUSTOMERS, build_acme_server
 
 pytestmark = pytest.mark.anyio
@@ -23,11 +24,14 @@ async def test_agent_sees_the_same_tools_as_the_server(audit, open_policy):
 
 
 async def test_tool_results_pass_through_unchanged(audit, open_policy):
+    # Plain-text tools pass through as-is, apart from masking (the order's
+    # tracking number is a long number, which is masked unless a policy keeps it).
     async with Client(build_acme_server()) as direct:
         expected = await direct.call_tool("get_order", {"order_id": "1042"})
     async with Client(build_gateway(build_acme_server(), audit, policy=open_policy, purpose="testing")) as agent:
         actual = await agent.call_tool("get_order", {"order_id": "1042"})
-    assert actual.content == expected.content
+    assert actual.content[0].text == mask_text(expected.content[0].text, Masked())
+    assert len(actual.content) == len(expected.content) == 1
     assert not actual.is_error
 
 
