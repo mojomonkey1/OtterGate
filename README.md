@@ -263,7 +263,7 @@ OtterGate has no web server, database, HTML output or login of its own: it's a l
 
 ## Platform support
 
-OtterGate is built and tested on Linux and macOS. It runs on Windows, but with weaker protection there: the file permission, ownership and folder checks are POSIX-only, and appends from several processes aren't locked against each other (only within one process). Sixteen tests skip on Windows for those reasons. For anything beyond a demo, run it on Linux or macOS.
+OtterGate is built and tested on Linux and macOS. It runs on Windows, but with weaker protection there: the file permission, ownership and folder checks are POSIX-only, and appends from several processes aren't locked against each other (only within one process). Fourteen tests skip on Windows for those reasons. For anything beyond a demo, run it on Linux or macOS.
 
 ## Data
 

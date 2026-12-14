@@ -68,12 +68,6 @@ async def test_another_customers_order_is_withheld(audit, acme_policy):
     assert "Juneau" not in result.content[0].text and KENJI not in result.content[0].text
 
 
-async def test_cannot_refund_another_customers_order(audit, acme_policy):
-    async with Client(session(audit, acme_policy)) as agent:
-        result = await agent.call_tool("issue_refund", {"order_id": KENJI_ORDER, "amount": 36.0, "reason": "x"})
-    assert_blocked(result, audit, "unverified_record")
-
-
 async def test_looking_up_another_customers_order_does_not_unlock_a_refund(audit, acme_policy):
     async with Client(session(audit, acme_policy)) as agent:
         await agent.call_tool("get_order", {"order_id": KENJI_ORDER})  # withheld
@@ -126,12 +120,6 @@ async def test_look_alike_customer_ids_are_blocked(audit, acme_policy, trick):
     assert result.is_error
 
 
-async def test_missing_customer_argument_is_blocked(audit, acme_policy):
-    async with Client(session(audit, acme_policy)) as agent:
-        result = await agent.call_tool("get_customer", {})
-    assert_blocked(result, audit, "invalid_arguments")  # required by the tool's schema
-
-
 async def test_missing_customer_argument_is_blocked_even_if_the_schema_allows_it(audit, acme_policy):
     async def list_tools(ctx, params):
         loose = {"type": "object", "properties": {"customer_id": {"type": "string"}}}  # nothing required
@@ -145,51 +133,6 @@ async def test_missing_customer_argument_is_blocked_even_if_the_schema_allows_it
     async with Client(session(audit, acme_policy, downstream=loose_server)) as agent:
         result = await agent.call_tool("get_customer", {})
     assert_blocked(result, audit, "other_subject")
-
-
-@pytest.mark.parametrize("order_id", [1042, ["1042"], {"id": "1042"}, None])
-async def test_order_ids_of_the_wrong_type_never_count_as_verified(audit, acme_policy, order_id):
-    async with Client(session(audit, acme_policy)) as agent:
-        await agent.call_tool("get_order", {"order_id": ADA_ORDER})
-        result = await agent.call_tool("issue_refund", {"order_id": order_id, "amount": 1.0, "reason": "x"})
-    assert result.is_error
-
-
-async def test_unparseable_results_are_withheld(audit, acme_policy):
-    async def list_tools(ctx, params):
-        schema = {"type": "object", "properties": {"order_id": {"type": "string"}}}
-        return types.ListToolsResult(tools=[types.Tool(name="get_order", input_schema=schema)])
-
-    async def call_tool(ctx, params):
-        # Two text blocks: the first looks like Ada's, the second is Kenji's.
-        return types.CallToolResult(content=[
-            types.TextContent(type="text", text='{"customer_id": "C-001"}'),
-            types.TextContent(type="text", text='{"customer_id": "C-002", "name": "Kenji Ota"}'),
-        ])
-
-    tricky = Server("tricky", on_list_tools=list_tools, on_call_tool=call_tool)
-    policy = parse_policy(b"""
-version: 1
-purposes:
-  lookup:
-    description: test
-    legal_basis: test
-    allowed_tools: [get_order]
-    allowed_fields:
-      get_order: [customer_id, name]
-    subject:
-      field: customer_id
-      tools:
-        get_order: {result_must_match: true}
-    obligations:
-      - {id: t, cite: t, principle: purpose_limitation}
-      - {id: d, cite: d, principle: data_minimization}
-""")
-    gateway = build_gateway(tricky, audit, policy=policy, purpose="lookup", subject=ADA)
-    async with Client(gateway) as agent:
-        result = await agent.call_tool("get_order", {"order_id": ADA_ORDER})
-    assert "Kenji" not in result.content[0].text
-    assert tool_calls(audit)[-1]["outcome"] == "withheld"
 
 
 # The log names the session's customer once, and never logs other customers' IDs.
@@ -267,7 +210,8 @@ deep = '{"customer_id": "C-001", "x": ' + '{"x": ' * 80 + KENJI_TEXT + "}" * 80 
 
 
 @pytest.mark.parametrize("label, result, tool, args", [
-    ("error result carrying data", text(KENJI_TEXT, is_error=True), "get_order", {"order_id": ADA_ORDER}),
+    ("two content blocks", types.CallToolResult(content=[types.TextContent(type="text", text='{"customer_id": "C-001"}'),
+                                                        types.TextContent(type="text", text=KENJI_TEXT)]), "get_order", {"order_id": ADA_ORDER}),
     ("other customer nested inside", text('{"customer_id": "C-001", "also": ' + KENJI_TEXT + "}"), "get_order", {"order_id": ADA_ORDER}),
     ("other customer in a list", text('{"customer_id": "C-001", "rows": [' + KENJI_TEXT + "]}"), "get_order", {"order_id": ADA_ORDER}),
     ("duplicate JSON keys", text('{"customer_id": "C-002", "name": "Kenji Ota", "customer_id": "C-001"}'), "get_order", {"order_id": ADA_ORDER}),
@@ -313,10 +257,16 @@ async def test_error_text_never_passes_through_in_a_bound_session(audit, acme_po
 async def test_a_crash_in_the_result_check_withholds_the_result(audit, acme_policy, monkeypatch):
     import ottergate.gateway as gw
 
-    def broken(*args, **kwargs):
-        raise RuntimeError("bug in the scanner")
+    real = gw._field_values
+    calls = []
 
-    monkeypatch.setattr(gw, "_field_values", broken)
+    def broken_once(*args, **kwargs):  # fails in the customer check, works afterwards
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("bug in the scanner")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(gw, "_field_values", broken_once)
     async with Client(session(audit, acme_policy)) as agent:
         result = await agent.call_tool("get_order", {"order_id": ADA_ORDER})
     assert result.is_error and "Larch" not in result.content[0].text

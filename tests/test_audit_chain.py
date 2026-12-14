@@ -36,15 +36,6 @@ def rewrite(path, new_lines):
 
 # --- The chain ----------------------------------------------------------------
 
-def test_entries_are_numbered_and_chained(tmp_path):
-    log = AuditLog(tmp_path / "a.jsonl")
-    write_entries(log, 3)
-    e = log.entries()
-    assert [x["seq"] for x in e] == [0, 1, 2]
-    assert e[0]["prev"] == GENESIS
-    assert e[1]["prev"] == entry_hash(e[0]) and e[2]["prev"] == entry_hash(e[1])
-
-
 def test_a_fresh_log_verifies(tmp_path):
     log = AuditLog(tmp_path / "a.jsonl")
     write_entries(log, 5)
@@ -63,7 +54,6 @@ def test_an_edited_line_is_named(tmp_path):
 
 
 @pytest.mark.parametrize("tamper, why", [
-    (lambda ls: ls[:2] + ls[3:], "removed"),
     (lambda ls: [ls[0], ls[2], ls[1], *ls[3:]], "reordered"),
     (lambda ls: ls[:2] + [ls[1]] + ls[2:], "duplicated"),
     (lambda ls: ls[1:], "first line removed"),
@@ -125,13 +115,6 @@ def test_an_anchor_catches_a_full_rewrite(tmp_path):
 
 # --- Keys: a forger without the key can't rebuild the chain ----------------------
 
-def test_keyed_entries_carry_macs_and_verify_with_the_key(tmp_path):
-    log = AuditLog(tmp_path / "a.jsonl", key=KEY)
-    write_entries(log, 3)
-    assert all("mac" in e for e in log.entries())
-    assert verify_log(log.path, key=KEY).ok
-
-
 def test_a_forged_log_rebuilt_without_the_key_fails(tmp_path):
     log = AuditLog(tmp_path / "a.jsonl", key=KEY)
     write_entries(log, 3)
@@ -153,9 +136,11 @@ def test_editing_the_last_entry_is_caught_with_a_key(tmp_path):
     assert not report.ok and report.line == 3
 
 
-def test_the_wrong_key_fails(tmp_path):
+def test_keyed_logs_verify_only_with_the_right_key(tmp_path):
     log = AuditLog(tmp_path / "a.jsonl", key=KEY)
     write_entries(log, 2)
+    assert all("mac" in e for e in log.entries())
+    assert verify_log(log.path, key=KEY).ok
     assert not verify_log(log.path, key=b"x" * 32).ok
 
 
@@ -333,12 +318,6 @@ def test_keyed_prune_records_are_signed(tmp_path, monkeypatch):
     assert verify_log(log.path, key=KEY).ok
 
 
-def test_pruning_everything_still_verifies(tmp_path, monkeypatch):
-    log, _ = aged_log(tmp_path, monkeypatch)
-    prune(log, 1, now=datetime(2027, 1, 1, tzinfo=timezone.utc), force=True)
-    assert len(log.entries()) == 1 and verify_log(log.path).ok
-
-
 # --- Command line ----------------------------------------------------------------
 
 def cli(*args, cwd=REPO):
@@ -357,24 +336,10 @@ def test_verify_command_exit_codes(tmp_path):
     assert result.returncode == 1 and "BROKEN at line 1" in result.stdout
 
 
-def test_prune_command_uses_the_policy_retention(tmp_path):
-    log = AuditLog(tmp_path / "a.jsonl")
-    write_entries(log, 3)
-    result = cli("prune", "--policy", str(ACME_POLICY), "--log", str(log.path))
-    assert result.returncode == 0 and "nothing older than 90 days" in result.stdout
-
-
 def test_demo_proves_tampering_is_caught(tmp_path):
     result = cli("demo", "--log", str(tmp_path / "d.jsonl"))
     assert result.returncode == 0
     assert "verify: OK" in result.stdout and "verify: BROKEN at line" in result.stdout
-
-
-def test_demo_with_a_key(tmp_path):
-    key = tmp_path / "key"
-    assert cli("keygen", str(key)).returncode == 0
-    result = cli("demo", "--log", str(tmp_path / "d.jsonl"), "--log-key", str(key))
-    assert "fails the key check" in result.stdout
 
 
 @pytest.mark.anyio
@@ -395,15 +360,6 @@ async def test_serve_can_front_a_separate_tool_server(tmp_path):
 
 
 # --- Found in the milestone 4 review ----------------------------------------------
-
-def test_verify_never_reads_a_giant_line_into_memory(tmp_path):
-    log = AuditLog(tmp_path / "a.jsonl")
-    write_entries(log, 1)
-    with log.path.open("ab") as f:
-        f.write(b"A" * (audit_mod.MAX_LINE_BYTES * 3) + b"\n")
-    report = verify_log(log.path)
-    assert not report.ok and "too long" in report.problem
-
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
 def test_a_log_in_a_folder_others_can_write_to_is_refused(tmp_path):

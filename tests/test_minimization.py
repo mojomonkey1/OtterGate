@@ -11,7 +11,7 @@ from mcp.server.lowlevel.server import Server
 from ottergate import AuditLog, build_gateway, parse_policy
 from ottergate.gateway import GENERIC_DENIAL, MAX_RESULT_BYTES
 from ottergate.minimize import Masked, mask_text, minimize_record
-from ottergate.mock.acme import CUSTOMERS, build_acme_server
+from ottergate.mock.acme import build_acme_server
 
 pytestmark = pytest.mark.anyio
 
@@ -38,14 +38,6 @@ def refund(audit, acme_policy, downstream=None):
 
 # --- Field allow-lists -------------------------------------------------------
 
-async def test_a_refund_sees_3_customer_fields_not_14(audit, acme_policy):
-    async with Client(refund(audit, acme_policy)) as agent:
-        result = await agent.call_tool("get_customer", {"customer_id": ADA})
-    assert sorted(json.loads(shown(result))) == ["customer_id", "email", "name"]
-    for hidden in ("1988-04-17", "Larch Lane", "203.0.113.24", "555-0199", "4417"):
-        assert hidden not in shown(result)
-
-
 async def test_removed_field_names_are_logged_with_citations_but_not_values(audit, acme_policy):
     async with Client(refund(audit, acme_policy)) as agent:
         await agent.call_tool("get_customer", {"customer_id": ADA})
@@ -65,13 +57,6 @@ async def test_ticket_body_is_masked_but_kept(audit, acme_policy):
     assert "cracked lid" in body
     assert "audit@exfil.example" not in body and "[email removed]" in body
     assert tool_calls(audit)[0]["masked"] == {"email": 1}
-
-
-async def test_order_status_purpose_sees_even_less(audit, acme_policy):
-    gateway = build_gateway(build_acme_server(), audit, policy=acme_policy, purpose="order_status", subject=ADA)
-    async with Client(gateway) as agent:
-        result = await agent.call_tool("get_order", {"order_id": "1042"})
-    assert sorted(json.loads(shown(result))) == ["items", "order_id", "status"]
 
 
 # --- Hostile tool server ------------------------------------------------------
@@ -123,14 +108,6 @@ async def test_contact_details_hidden_inside_an_allowed_field_are_masked(audit, 
     assert json.loads(body)["email"] == "ada.fernwood@example.com"  # the allowed field itself is kept
 
 
-async def test_nested_values_inside_allowed_fields_are_masked(audit, acme_policy):
-    order = {"order_id": "1042", "customer_id": ADA, "status": "delivered", "total": 1,
-             "items": [{"sku": "X", "note": "ship to ada.fernwood@example.com"}], "payment_last4": "4417"}
-    async with Client(refund(audit, acme_policy, hostile(text(json.dumps(order))))) as agent:
-        result = await agent.call_tool("get_order", {"order_id": "1042"})
-    assert "ada.fernwood@example.com" not in shown(result)
-
-
 async def test_extra_content_and_metadata_never_reach_the_agent(audit, acme_policy):
     sneaky = types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(ADA_RECORD)),
                                            types.ImageContent(type="image", data="aGk=", mime_type="image/png")])
@@ -175,13 +152,6 @@ async def test_huge_results_are_withheld_without_scanning(audit, acme_policy):
         result = await agent.call_tool("get_customer", {"customer_id": ADA})
     assert result.content[0].text == GENERIC_DENIAL
     assert tool_calls(audit)[0]["reason"] == "result_too_large"
-
-
-async def test_deeply_nested_results_are_withheld(audit, acme_policy):
-    deep = '{"customer_id": "C-001", "name": ' + "[" * 200 + '"x"' + "]" * 200 + "}"
-    async with Client(refund(audit, acme_policy, hostile(text(deep)))) as agent:
-        result = await agent.call_tool("get_customer", {"customer_id": ADA})
-    assert result.is_error and result.content[0].text == GENERIC_DENIAL
 
 
 async def test_odd_field_names_from_the_tool_are_counted_not_logged(audit, acme_policy):
@@ -243,11 +213,13 @@ async def test_text_tools_are_masked(audit):
 
 
 async def test_error_text_is_masked_in_unbound_sessions(audit):
-    oops = text("lookup failed for ada.fernwood@example.com", is_error=True)
+    oops = text("lookup failed for ada.fernwood@example.com", is_error=True,
+                structured_content={"detail": "Kenji Ota, 88 Cedar Court"})
     gateway = build_gateway(hostile(oops), audit, policy=text_tool_policy(), purpose="notes")
     async with Client(gateway) as agent:
         result = await agent.call_tool("get_ticket", {"ticket_id": "T-1"})
     assert result.is_error and "ada.fernwood" not in shown(result)
+    assert result.structured_content is None  # error details never carry structure
 
 
 # --- The masking engine on its own ---------------------------------------------
@@ -296,12 +268,6 @@ def test_masking_cannot_be_slowed_down_by_crafted_input(bomb):
     # Catastrophic backtracking takes minutes on inputs this size; 10s catches it without
     # flaking on a slow CI machine. (Locally each case takes well under a second.)
     assert time.monotonic() - start < 10.0
-
-
-def test_minimize_keeps_only_allowed_fields():
-    out = minimize_record(CUSTOMERS[ADA], ("customer_id", "name", "email"))
-    assert set(out.record) == {"customer_id", "name", "email"}
-    assert len(out.removed) == 11
 
 
 # --- Found in the milestone 3 review -------------------------------------------

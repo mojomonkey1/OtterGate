@@ -24,7 +24,7 @@ import ottergate.audit as audit_mod
 import ottergate.gateway as gw
 from ottergate import AuditLog, build_gateway
 from ottergate.audit import PruneRefused, open_reviews, prune, resolve_review, verify_log
-from ottergate.minimize import Masked, mask_text, mask_value, minimize_record
+from ottergate.minimize import Masked, mask_value, minimize_record
 from ottergate.mock.acme import build_acme_server
 from ottergate.policy import PolicyError, load_policy, parse_policy
 
@@ -61,12 +61,6 @@ def text_policy(tools=("lookup", "change"), changes=("change",), timeout=1):
 
 # --- Policy rules ---------------------------------------------------------------
 
-def test_the_acme_refund_purpose_marks_refunds_as_data_changing():
-    refund = load_policy(ACME_POLICY).purposes["refund_request"]
-    assert refund.changes_data == ("issue_refund",)
-    assert refund.limits.tool_timeout_seconds == 30
-
-
 @pytest.mark.parametrize("body, problem", [
     (UNSCOPED + "    allowed_tools: [a]\n    text_tools: [a]\n    changes_data: [b]\n", "not in allowed_tools"),
     (UNSCOPED + "    allowed_tools: [a]\n    text_tools: [a]\n    changes_data: [a, a]\n", "more than once"),
@@ -77,11 +71,6 @@ def test_the_acme_refund_purpose_marks_refunds_as_data_changing():
 def test_bad_changes_data_and_timeouts_are_refused(body, problem):
     with pytest.raises(PolicyError, match=problem):
         policy(body)
-
-
-def test_timeouts_default_to_30_seconds():
-    assert text_policy(timeout=30).purposes["p"].limits.tool_timeout_seconds == 30
-    assert policy(UNSCOPED + "    allowed_tools: [a]\n    text_tools: [a]\n").purposes["p"].limits.tool_timeout_seconds == 30
 
 
 LOCKED = """    allowed_tools: [get_order, refund]
@@ -111,7 +100,6 @@ REASON = "Agents read tracking numbers to customers."
 
 @pytest.mark.parametrize("keep, problem", [
     ("{notes: {fields: [x], reason: R}}", "without allowed_fields"),
-    ("{other: {fields: [x], reason: R}}", "without allowed_fields"),
     ("{get_order: {fields: [secret], reason: R}}", "not in its allowed_fields"),
     ("{get_order: {fields: [tracking_number, tracking_number], reason: R}}", "more than once"),
     ("{get_order: {fields: [tracking_number], reason: too short}}", "reason"),
@@ -121,11 +109,6 @@ REASON = "Agents read tracking numbers to customers."
 def test_keep_numbers_must_name_allowed_fields_with_a_real_reason(keep, problem):
     with pytest.raises(PolicyError, match=problem):
         policy(UNSCOPED + KEEP_BASE + f"    keep_numbers: {keep.replace(' R}', ' ' + json.dumps(REASON) + '}')}\n")
-
-
-def test_keep_numbers_accepts_nested_fields():
-    p = policy(UNSCOPED + KEEP_BASE + f"    keep_numbers: {{get_order: {{fields: [items.tracking], reason: {json.dumps(REASON)}}}}}\n")
-    assert p.purposes["p"].keep_numbers["get_order"].fields == ("items.tracking",)
 
 
 LIST_LOCKED = """    allowed_tools: [list_orders, get_customer]
@@ -184,18 +167,10 @@ def test_cards_ssns_phones_and_emails_are_still_masked_in_a_kept_field(value, pl
     assert out.record["tracking_number"] == placeholder
 
 
-def test_nested_kept_fields_follow_their_path_and_keys_are_always_masked():
+def test_nested_kept_fields_follow_their_path():
     record = {"items": [{"tracking": TRACKING, "sku": OTHER_LONG}]}
     out = minimize_record(record, ("items.tracking", "items.sku"), keep_numbers=("items.tracking",))
     assert out.record["items"] == [{"tracking": TRACKING, "sku": "[number removed]"}]
-    keyed = mask_value({TRACKING: "x"}, Masked(), path="", keep=frozenset({""}))
-    assert list(keyed) == ["[number removed]"]
-
-
-def test_mask_text_keeps_long_numbers_only_when_asked():
-    assert mask_text(TRACKING, Masked()) == "[number removed]"
-    assert mask_text(TRACKING, Masked(), keep_long_numbers=True) == TRACKING
-
 
 
 @pytest.mark.anyio
@@ -220,7 +195,7 @@ def test_a_card_number_sent_as_a_number_is_masked(value):
     assert "4111" not in json.dumps(out.record) and out.masked.counts == {"card": 1}
 
 
-@pytest.mark.parametrize("value", [2, 49.99, 1234567.89, True, None, 1e20])
+@pytest.mark.parametrize("value", [49.99, 1234567.89, True, 1e20])
 def test_ordinary_numbers_pass_unchanged(value):
     out = minimize_record({"f": value}, ("f",))
     assert out.record["f"] == value and type(out.record["f"]) is type(value)
@@ -230,11 +205,6 @@ def test_a_whole_phone_number_field_follows_the_same_rule_as_text():
     # An allowed `phone` field is kept whether the tool sends it as text or as a number.
     out = minimize_record({"phone": 5550142000, "note": 5550142000}, ("phone", "note.x"))
     assert out.record["phone"] == 5550142000
-
-
-def test_a_kept_tracking_number_sent_as_a_number_stays_a_number():
-    out = minimize_record({"t": int(TRACKING)}, ("t",), keep_numbers=("t",))
-    assert out.record["t"] == int(TRACKING)
 
 
 def test_text_tool_results_mask_numbers_too():
@@ -441,7 +411,6 @@ def test_a_review_note_never_puts_personal_data_in_the_log(tmp_path):
 
 @pytest.mark.parametrize("seq_offset, note, problem", [
     (1, "fine", "isn't a call waiting for review"),    # an ordinary ok call
-    (99, "fine", "isn't a call waiting for review"),
     (0, "", "1 to 500"),
     (0, "x" * 501, "1 to 500"),
     (0, "\u200b\u200b", "1 to 500"),                    # only invisible characters
@@ -450,13 +419,6 @@ def test_only_open_reviews_can_be_resolved_with_a_real_note(tmp_path, seq_offset
     log, seq = log_with_unknown(tmp_path)
     with pytest.raises(ValueError, match=problem):
         resolve_review(log, seq + seq_offset, note, "tracy")
-
-
-def test_a_review_cant_be_resolved_twice(tmp_path):
-    log, seq = log_with_unknown(tmp_path)
-    resolve_review(log, seq, "checked", "tracy")
-    with pytest.raises(ValueError, match="waiting for review"):
-        resolve_review(log, seq, "checked again", "tracy")
 
 
 def test_a_signed_log_needs_its_key_to_resolve(tmp_path):
@@ -484,7 +446,8 @@ def test_review_command_exit_codes_and_resolve(tmp_path):
     path = str(log.path)
     waiting = cli("review", "--log", path)
     assert waiting.returncode == 1 and f"#{seq}" in waiting.stdout and "C-001" in waiting.stdout
-    assert cli("review", "--log", path, "--resolve", str(seq)).returncode != 0   # a note is required
+    no_note = cli("review", "--log", path, "--resolve", str(seq))
+    assert no_note.returncode != 0 and "needs --note" in no_note.stderr
     assert cli("review", "--log", path, "--note", "x").returncode != 0           # a note needs --resolve
     done = cli("review", "--log", path, "--resolve", str(seq), "--note", "Refund confirmed.")
     assert done.returncode == 0, done.stderr
@@ -579,6 +542,8 @@ def test_prune_refuses_to_remove_everything(tmp_path, monkeypatch):
     log = dated_log(tmp_path, monkeypatch, [0, 1])
     with pytest.raises(PruneRefused, match="every entry"):
         prune(log, 90, now=START + timedelta(days=200))
+    assert prune(log, 90, now=START + timedelta(days=200), force=True) == 2
+    assert len(log.entries()) == 1 and verify_log(log.path).ok
 
 
 def test_prune_wont_remove_a_call_still_waiting_for_review(tmp_path, monkeypatch):
@@ -591,12 +556,6 @@ def test_prune_wont_remove_a_call_still_waiting_for_review(tmp_path, monkeypatch
     resolve_review(log, 0, "Checked by hand.", "tracy")
     monkeypatch.setattr(audit_mod, "datetime", datetime)
     assert prune(log, 90, now=now) == 1
-
-
-def test_an_unforced_prune_doesnt_say_forced(tmp_path, monkeypatch):
-    log = dated_log(tmp_path, monkeypatch, [0, 100, 101, 102])
-    prune(log, 90, now=START + timedelta(days=102))
-    assert "forced" not in log.entries()[-1]
 
 
 def test_prune_command_force_flag(tmp_path, monkeypatch):

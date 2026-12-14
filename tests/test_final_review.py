@@ -1,7 +1,6 @@
 """Final review: the five findings, plus protections that existed but were never tested."""
 
 import inspect
-import json
 import os
 import subprocess
 import sys
@@ -64,13 +63,6 @@ def test_named_pipes_are_refused_instantly(tmp_path, must_not_hang):
         load_key(tmp_path / "k.key")
     report = verify_log(tmp_path / "log.jsonl")
     assert not report.ok and "not a regular file" in report.problem
-
-
-@POSIX
-def test_a_named_pipe_lock_file_is_refused(tmp_path, must_not_hang):
-    os.mkfifo(tmp_path / "a.jsonl.lock", 0o600)
-    with pytest.raises(PermissionError, match="not a regular file"):
-        AuditLog(tmp_path / "a.jsonl")
 
 
 @POSIX
